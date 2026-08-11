@@ -73,6 +73,11 @@ pub struct Config {
     pub min_space_to_start_recording_mb: u64,
     /// Minimum disk space required to continue a recording
     pub min_space_to_continue_recording_mb: u64,
+    /// Delete recordings older than this many days. None disables age pruning.
+    pub max_age_days: Option<u32>,
+    /// Delete oldest recordings when the store exceeds this total size.
+    /// None disables size pruning.
+    pub max_total_mb: Option<u64>,
     /// GPS mode
     pub gps_mode: GpsMode,
     /// Fixed latitude used when gps_mode=1
@@ -145,7 +150,12 @@ impl Default for Config {
             enabled_notifications: vec![NotificationType::Warning, NotificationType::LowBattery],
             auto_check_updates: true,
             min_space_to_start_recording_mb: 1,
-            min_space_to_continue_recording_mb: 1,
+            // Deliberately not 1: write_manifest writes a temp file and
+            // renames, so running the flash to its last megabyte risks losing
+            // the manifest along with the captures it indexes.
+            min_space_to_continue_recording_mb: 32,
+            max_age_days: None,
+            max_total_mb: None,
             gps_mode: GpsMode::Disabled,
             gps_fixed_latitude: None,
             gps_fixed_longitude: None,

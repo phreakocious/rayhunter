@@ -63,6 +63,8 @@ pub struct DiagTask {
     notification_channel: tokio::sync::mpsc::Sender<Notification>,
     min_space_to_start_mb: u64,
     min_space_to_continue_mb: u64,
+    max_age_days: Option<u32>,
+    max_total_mb: Option<u64>,
     gps_mode: GpsMode,
     gps_fixed_coords: Option<(f64, f64)>,
     state: DiagState,
@@ -85,6 +87,23 @@ enum DiskSpaceCheck {
     Warning(u64),
     Critical(u64),
     Failed,
+}
+
+/// Applies the configured retention limits. Failures are logged, never
+/// propagated: pruning must not abort recording teardown or the disk check.
+///
+/// A free function rather than a DiagTask method so it can be called while
+/// `self.state` is mutably borrowed.
+async fn prune_store(
+    qmdl_store: &mut RecordingStore,
+    max_age_days: Option<u32>,
+    max_total_mb: Option<u64>,
+) {
+    match qmdl_store.prune(max_age_days, max_total_mb).await {
+        Ok(0) => {}
+        Ok(n) => info!("pruned {n} recording(s) to satisfy retention limits"),
+        Err(e) => warn!("failed to prune recordings: {e}"),
+    }
 }
 
 fn check_disk_space(path: &std::path::Path, warning_mb: u64, critical_mb: u64) -> DiskSpaceCheck {
@@ -115,6 +134,8 @@ impl DiagTask {
         notification_channel: tokio::sync::mpsc::Sender<Notification>,
         min_space_to_start_mb: u64,
         min_space_to_continue_mb: u64,
+        max_age_days: Option<u32>,
+        max_total_mb: Option<u64>,
         gps_mode: GpsMode,
         gps_fixed_coords: Option<(f64, f64)>,
     ) -> Self {
@@ -125,6 +146,8 @@ impl DiagTask {
             notification_channel,
             min_space_to_start_mb,
             min_space_to_continue_mb,
+            max_age_days,
+            max_total_mb,
             gps_mode,
             gps_fixed_coords,
             state: DiagState::Stopped,
@@ -226,6 +249,7 @@ impl DiagTask {
         if let Err(e) = qmdl_store.close_current_entry().await {
             error!("couldn't close current entry: {e}");
         }
+        prune_store(qmdl_store, self.max_age_days, self.max_total_mb).await;
         if let Err(e) = self
             .ui_update_sender
             .send(display::DisplayState::Paused)
@@ -331,6 +355,9 @@ impl DiagTask {
             debug!("skipping non-userspace diag messages...");
             return;
         }
+        // Copied out before the &mut self.state borrow below, which would
+        // otherwise block reading these fields inside the block.
+        let (max_age_days, max_total_mb) = (self.max_age_days, self.max_total_mb);
         // keep track of how many bytes were written to the QMDL file so we can read
         // a valid block of data from it in the HTTP server
         if let DiagState::Recording {
@@ -340,6 +367,10 @@ impl DiagTask {
         {
             if self.bytes_since_space_check >= DISK_CHECK_BYTES_INTERVAL {
                 self.bytes_since_space_check = 0;
+                // A recording session can run for weeks, so pruning only on
+                // close would let a long-running device fill its disk — the
+                // exact failure retention exists to prevent.
+                prune_store(qmdl_store, max_age_days, max_total_mb).await;
                 match check_disk_space(
                     &qmdl_store.path,
                     self.min_space_to_start_mb,
@@ -465,6 +496,8 @@ pub fn run_diag_read_thread(
     notification_channel: tokio::sync::mpsc::Sender<Notification>,
     min_space_to_start_mb: u64,
     min_space_to_continue_mb: u64,
+    max_age_days: Option<u32>,
+    max_total_mb: Option<u64>,
     gps_mode: GpsMode,
     gps_fixed_coords: Option<(f64, f64)>,
 ) {
@@ -483,6 +516,8 @@ pub fn run_diag_read_thread(
             notification_channel,
             min_space_to_start_mb,
             min_space_to_continue_mb,
+            max_age_days,
+            max_total_mb,
             gps_mode,
             gps_fixed_coords,
         );

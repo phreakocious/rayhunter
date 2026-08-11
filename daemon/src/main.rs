@@ -248,6 +248,8 @@ async fn run_with_config(
             notification_service.new_handler(),
             config.min_space_to_start_recording_mb,
             config.min_space_to_continue_recording_mb,
+            config.max_age_days,
+            config.max_total_mb,
             config.gps_mode,
             gps_fixed_coords,
         );

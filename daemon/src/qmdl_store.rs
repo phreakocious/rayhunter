@@ -525,6 +525,71 @@ impl RecordingStore {
         Ok(())
     }
 
+    /// Deletes old entries to satisfy the configured retention limits.
+    /// Returns the number of entries deleted.
+    ///
+    /// Both limits apply independently when both are set. The current entry is
+    /// never pruned. Entries are removed oldest-first.
+    pub async fn prune(
+        &mut self,
+        max_age_days: Option<u32>,
+        max_total_mb: Option<u64>,
+    ) -> Result<usize, RecordingStoreError> {
+        if max_age_days.is_none() && max_total_mb.is_none() {
+            return Ok(0);
+        }
+
+        let now = rayhunter::clock::get_adjusted_now();
+        let mut deleted = 0;
+
+        if let Some(days) = max_age_days {
+            let cutoff = TimeDelta::days(i64::from(days));
+            let stale: Vec<String> = self
+                .manifest
+                .entries
+                .iter()
+                .filter(|entry| !self.is_current_entry(&entry.name))
+                .filter(|entry| now - entry.last_message_time.unwrap_or(entry.start_time) > cutoff)
+                .map(|entry| entry.name.clone())
+                .collect();
+            for name in stale {
+                self.delete_entry(&name).await?;
+                deleted += 1;
+            }
+        }
+
+        if let Some(max_mb) = max_total_mb {
+            let max_bytes = max_mb.saturating_mul(1024 * 1024);
+            loop {
+                let total: u64 = self
+                    .manifest
+                    .entries
+                    .iter()
+                    .map(|entry| entry.qmdl_size_bytes as u64)
+                    .sum();
+                if total <= max_bytes {
+                    break;
+                }
+                // Entries are appended in creation order, so the first
+                // non-current entry is the oldest.
+                let Some(name) = self
+                    .manifest
+                    .entries
+                    .iter()
+                    .find(|entry| !self.is_current_entry(&entry.name))
+                    .map(|entry| entry.name.clone())
+                else {
+                    // Only the current entry remains; nothing left to prune.
+                    break;
+                };
+                self.delete_entry(&name).await?;
+                deleted += 1;
+            }
+        }
+
+        Ok(deleted)
+    }
+
     pub async fn delete_all_entries(&mut self) -> Result<(), RecordingStoreError> {
         if self.current_entry.is_some() {
             self.close_current_entry().await?;
@@ -724,5 +789,108 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.get_next_unuploaded_entry(TimeDelta::seconds(3)), None);
+    }
+
+    #[tokio::test]
+    async fn test_prune_by_age_removes_only_old_entries() {
+        let dir = make_temp_dir();
+        let mut store = RecordingStore::create(dir.path()).await.unwrap();
+
+        store.new_entry(GpsMode::Disabled).await.unwrap();
+        store.close_current_entry().await.unwrap();
+        store.new_entry(GpsMode::Disabled).await.unwrap();
+        store.close_current_entry().await.unwrap();
+
+        // Backdate the first entry by 10 days.
+        store.manifest.entries[0].start_time =
+            rayhunter::clock::get_adjusted_now() - TimeDelta::days(10);
+        store.manifest.entries[0].last_message_time = Some(store.manifest.entries[0].start_time);
+
+        let deleted = store.prune(Some(7), None).await.unwrap();
+        assert_eq!(deleted, 1, "exactly the 10-day-old entry should be pruned");
+        assert_eq!(store.manifest.entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_prune_by_size_removes_oldest_first() {
+        let dir = make_temp_dir();
+        let mut store = RecordingStore::create(dir.path()).await.unwrap();
+
+        for _ in 0..3 {
+            store.new_entry(GpsMode::Disabled).await.unwrap();
+            store.close_current_entry().await.unwrap();
+        }
+        // ManifestEntry::new names entries by whole-second timestamp, so three
+        // entries created in one tick collide on name. Rename them here so the
+        // test can tell them apart. See test_entry_names_collide_within_a_second.
+        for (i, entry) in store.manifest.entries.iter_mut().enumerate() {
+            entry.name = format!("entry{i}");
+            // 4 MB each, 12 MB total.
+            entry.qmdl_size_bytes = 4 * 1024 * 1024;
+        }
+        let oldest = store.manifest.entries[0].name.clone();
+        let newest = store.manifest.entries[2].name.clone();
+
+        let deleted = store.prune(None, Some(9)).await.unwrap();
+        assert_eq!(deleted, 1, "one 4MB entry brings 12MB under the 9MB cap");
+        assert!(
+            !store.manifest.entries.iter().any(|e| e.name == oldest),
+            "the oldest entry should have been pruned first",
+        );
+        assert!(
+            store.manifest.entries.iter().any(|e| e.name == newest),
+            "the newest entry must survive",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prune_never_deletes_the_current_entry() {
+        let dir = make_temp_dir();
+        let mut store = RecordingStore::create(dir.path()).await.unwrap();
+        store.new_entry(GpsMode::Disabled).await.unwrap();
+
+        store.manifest.entries[0].start_time =
+            rayhunter::clock::get_adjusted_now() - TimeDelta::days(365);
+        store.manifest.entries[0].last_message_time = Some(store.manifest.entries[0].start_time);
+
+        let deleted = store.prune(Some(1), Some(1)).await.unwrap();
+        assert_eq!(deleted, 0, "the in-progress recording must never be pruned");
+        assert_eq!(store.manifest.entries.len(), 1);
+    }
+
+    /// Documents a pre-existing bug found while adding pruning.
+    ///
+    /// ManifestEntry::new derives the entry name from a whole-second timestamp
+    /// and new_entry does not check for collisions. Two recordings started in
+    /// the same second therefore share a name AND all their filenames, so the
+    /// second entry's File::create truncates the first entry's capture.
+    /// entry_for_name and delete_entry also resolve to whichever comes first.
+    ///
+    /// This test asserts the buggy behavior so the bug is captured rather than
+    /// forgotten. When it is fixed, invert these assertions.
+    #[tokio::test]
+    async fn test_entry_names_collide_within_a_second() {
+        let dir = make_temp_dir();
+        let mut store = RecordingStore::create(dir.path()).await.unwrap();
+        store.new_entry(GpsMode::Disabled).await.unwrap();
+        store.new_entry(GpsMode::Disabled).await.unwrap();
+
+        assert_eq!(store.manifest.entries.len(), 2);
+        assert_eq!(
+            store.manifest.entries[0].name, store.manifest.entries[1].name,
+            "BUG: entries created in the same second collide on name, so they \
+             share files on disk and the second truncates the first",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prune_with_no_limits_is_a_no_op() {
+        let dir = make_temp_dir();
+        let mut store = RecordingStore::create(dir.path()).await.unwrap();
+        store.new_entry(GpsMode::Disabled).await.unwrap();
+        store.close_current_entry().await.unwrap();
+
+        let deleted = store.prune(None, None).await.unwrap();
+        assert_eq!(deleted, 0, "unconfigured pruning must not delete anything");
     }
 }
