@@ -214,6 +214,11 @@ async fn run_with_config(
     println!("R A Y H U N T E R 🐳");
 
     crate::auth::warn_if_unauthenticated(&config);
+    if let Some(url) = &config.ntfy_url
+        && url.starts_with("http://")
+    {
+        warn!("ntfy_url uses http://; notification contents are sent in the clear");
+    }
     crate::qmdl_store::apply_saved_clock_offset(std::path::Path::new(&config.qmdl_store_path))
         .await;
 

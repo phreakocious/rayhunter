@@ -61,6 +61,110 @@ On the first detection of a crash, a diagnostic snapshot is saved to `/data/rayh
 
 If recovery fails after 5 attempts, the status will change to **failed**. A reboot of the device will reset WiFi.
 
+## Web interface authentication
+
+By default the web interface has **no authentication** and listens on all
+interfaces. Anyone who can reach the device can download every capture, rewrite
+the configuration, and delete recordings.
+
+Set both keys to require HTTP Basic auth. Setting only one leaves auth disabled
+and logs an error — failing open is deliberate, so a typo cannot lock you out of
+a headless device you may not be able to reach physically.
+
+| Key | Required | Default | Description |
+| --- | --- | --- | --- |
+| `auth_username` | no | — | Username for HTTP Basic auth |
+| `auth_password` | no | — | Password for HTTP Basic auth |
+
+```toml
+auth_username = "orca"
+auth_password = "choose-something-long"
+```
+
+`GET /api/config` redacts `auth_password`, so the running password is never
+served back over the API.
+
+This is transport-unencrypted HTTP. On a network you do not trust, prefer
+reaching the interface over `adb forward tcp:8080 tcp:8080` rather than relying
+on the password alone.
+
+## Retention
+
+Recordings accumulate until the disk fills unless you bound them. Both keys are
+unset by default, preserving the previous behavior.
+
+| Key | Required | Default | Description |
+| --- | --- | --- | --- |
+| `max_age_days` | no | — | Delete recordings older than this many days |
+| `max_total_mb` | no | — | Delete oldest recordings once the store exceeds this size |
+
+Pruning runs when a recording closes and during the periodic disk-space check,
+so a long-running session cannot outgrow the limits. The in-progress recording
+is never pruned.
+
+## Encrypting recordings at rest
+
+`encrypt_to` takes an [age](https://age-encryption.org/) recipient — a public
+key. When set, each finished recording's capture (`.qmdl`) and GPS trace
+(`-gps.ndjson`) are encrypted to that key and the plaintext is shredded. The
+analysis report (`.ndjson`) stays readable on the device, since that is what you
+need to read there.
+
+Generate a keypair on your computer, not on the device:
+
+```console
+$ age-keygen -o rayhunter-key.txt
+Public key: age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p
+```
+
+Put **only the public key** in the device configuration:
+
+```toml
+encrypt_to = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"
+```
+
+Keep `rayhunter-key.txt` somewhere safe and off the device. The device holds no
+private key and cannot decrypt its own captures — which is the point, and also
+means **losing the private key makes every encrypted recording unrecoverable
+forever.**
+
+Decrypt later with:
+
+```console
+$ age -d -i rayhunter-key.txt 1699999999.qmdl.gz.age > 1699999999.qmdl.gz
+```
+
+Consequences while encryption is on:
+
+- PCAP download and re-analysis are unavailable for encrypted recordings. Both
+  need to parse the capture, and the device cannot decrypt it. Download the
+  `.age` file and work with it on your computer.
+- The ZIP download contains the `.age` files rather than plaintext.
+- Manifest recovery does not find encrypted recordings. If the manifest is lost,
+  the `.age` files survive but must be reassociated by hand.
+
+## What the ntfy notification channel reveals
+
+Notifications are a convenience with a real cost, so decide deliberately.
+
+Even over HTTPS, sending a notification discloses:
+
+- **that you run Rayhunter**, to the ntfy server operator and to anyone
+  observing your traffic — the destination host is visible even when the body
+  is not;
+- **when a detection fired**, since a notification is emitted at that moment.
+  An observer who cannot read the body still learns that something triggered,
+  and when;
+- **your alerts to anyone who guesses the topic.** ntfy topics are not secret.
+  Anyone who knows or guesses the topic name can subscribe to it. Use a long
+  random topic.
+
+These notifications travel over the same cellular link the capture is meant to
+scrutinize. If that link is what you are worried about, do not enable ntfy.
+
+Rayhunter warns at startup if `ntfy_url` uses `http://`, which sends the
+notification body in the clear.
+
 ## WebDAV Upload
 
 Rayhunter can automatically upload finished recordings to a WebDAV server. When a `[webdav]` section is present in `config.toml`, a background worker periodically scans the recording store and uploads any closed entry that is older than `min_age_secs`. Each eligible entry uploads two files: the raw `.qmdl` capture and its `.ndjson` analysis output. After a successful upload the entry is either marked as uploaded in the manifest (and skipped on subsequent polls), or deleted locally if `delete_on_upload = true`. With no `[webdav]` section, no upload worker runs.

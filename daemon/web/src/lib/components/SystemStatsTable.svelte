@@ -128,8 +128,13 @@
                     <td class="py-1 pr-4 text-gray-500 font-medium">Captured, not analyzed</td>
                     <td class="py-1" title={dropped_detail}>
                         {dropped_total} frames
-                        <a href="/doc/what-rayhunter-sees.html" class="ml-1 text-xs underline"
-                            >why?</a
+                        <!-- The daemon serves only its own embedded assets, so this
+                             has to point at the published book, not a local path. -->
+                        <a
+                            href="https://efforg.github.io/rayhunter/what-rayhunter-sees.html"
+                            target="_blank"
+                            rel="noreferrer"
+                            class="ml-1 text-xs underline">why?</a
                         >
                     </td>
                 </tr>

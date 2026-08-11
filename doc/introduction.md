@@ -7,6 +7,8 @@ It's also designed to be as easy to install and use as possible, regardless of y
 
 &rarr;  Check out the [installation guide](./installation.md) to get started.
 
+&rarr; **Before relying on Rayhunter, read [What Rayhunter sees](./what-rayhunter-sees.md).** It covers what the tool detects and — just as importantly — what it cannot: Rayhunter watches its own modem rather than your phone, all supported devices are LTE-only, and the web interface is unauthenticated until you configure it.
+
 &rarr; To learn more about the aim of the project, and about IMSI catchers in general, please check out our [introductory blog post](https://www.eff.org/deeplinks/2025/03/meet-rayhunter-new-open-source-tool-eff-detect-cellular-spying). 
 
 &rarr; For discussion, help, or to join the mattermost channel and get involved with the project and community check out the [many ways listed here](./support-feedback-community.md)!
