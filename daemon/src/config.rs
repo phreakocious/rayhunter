@@ -78,6 +78,11 @@ pub struct Config {
     /// Delete oldest recordings when the store exceeds this total size.
     /// None disables size pruning.
     pub max_total_mb: Option<u64>,
+    /// age recipient (public key) to encrypt finished recordings to, e.g.
+    /// "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p".
+    /// None disables encryption. The device never holds the private key, so it
+    /// cannot decrypt its own captures.
+    pub encrypt_to: Option<String>,
     /// GPS mode
     pub gps_mode: GpsMode,
     /// Fixed latitude used when gps_mode=1
@@ -156,6 +161,7 @@ impl Default for Config {
             min_space_to_continue_recording_mb: 32,
             max_age_days: None,
             max_total_mb: None,
+            encrypt_to: None,
             gps_mode: GpsMode::Disabled,
             gps_fixed_latitude: None,
             gps_fixed_longitude: None,

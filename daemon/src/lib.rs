@@ -5,6 +5,7 @@ pub mod config;
 pub mod crypto_provider;
 pub mod diag;
 pub mod display;
+pub mod encryption;
 pub mod error;
 pub mod gps;
 pub mod key_input;

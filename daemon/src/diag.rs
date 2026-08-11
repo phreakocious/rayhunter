@@ -65,6 +65,7 @@ pub struct DiagTask {
     min_space_to_continue_mb: u64,
     max_age_days: Option<u32>,
     max_total_mb: Option<u64>,
+    encrypt_to: Option<String>,
     gps_mode: GpsMode,
     gps_fixed_coords: Option<(f64, f64)>,
     state: DiagState,
@@ -136,6 +137,7 @@ impl DiagTask {
         min_space_to_continue_mb: u64,
         max_age_days: Option<u32>,
         max_total_mb: Option<u64>,
+        encrypt_to: Option<String>,
         gps_mode: GpsMode,
         gps_fixed_coords: Option<(f64, f64)>,
     ) -> Self {
@@ -148,6 +150,7 @@ impl DiagTask {
             min_space_to_continue_mb,
             max_age_days,
             max_total_mb,
+            encrypt_to,
             gps_mode,
             gps_fixed_coords,
             state: DiagState::Stopped,
@@ -246,9 +249,29 @@ impl DiagTask {
         {
             warn!("couldn't send analysis message: {e}");
         }
+        // Captured before close_current_entry, which clears the index.
+        let closed_entry_name = qmdl_store
+            .get_current_entry()
+            .map(|(_, entry)| entry.name.clone());
         if let Err(e) = qmdl_store.close_current_entry().await {
             error!("couldn't close current entry: {e}");
         }
+
+        // Encrypt before pruning, so a pruned entry is never left as plaintext.
+        if let Some(recipient) = self.encrypt_to.clone()
+            && let Some(name) = closed_entry_name
+            && let Err(e) = qmdl_store.encrypt_entry(&name, &recipient).await
+        {
+            // Leave the plaintext and warn. Discarding a capture because
+            // encryption failed would be worse than leaving it readable.
+            let reason = format!("failed to encrypt recording {name}: {e}");
+            error!("{reason}");
+            self.notification_channel
+                .send(Notification::new(NotificationType::Warning, reason, None))
+                .await
+                .ok();
+        }
+
         prune_store(qmdl_store, self.max_age_days, self.max_total_mb).await;
         if let Err(e) = self
             .ui_update_sender
@@ -498,6 +521,7 @@ pub fn run_diag_read_thread(
     min_space_to_continue_mb: u64,
     max_age_days: Option<u32>,
     max_total_mb: Option<u64>,
+    encrypt_to: Option<String>,
     gps_mode: GpsMode,
     gps_fixed_coords: Option<(f64, f64)>,
 ) {
@@ -518,6 +542,7 @@ pub fn run_diag_read_thread(
             min_space_to_continue_mb,
             max_age_days,
             max_total_mb,
+            encrypt_to,
             gps_mode,
             gps_fixed_coords,
         );

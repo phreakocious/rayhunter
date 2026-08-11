@@ -5,6 +5,7 @@ mod config;
 mod crypto_provider;
 mod diag;
 mod display;
+mod encryption;
 mod error;
 mod gps;
 mod key_input;
@@ -250,6 +251,7 @@ async fn run_with_config(
             config.min_space_to_continue_recording_mb,
             config.max_age_days,
             config.max_total_mb,
+            config.encrypt_to.clone(),
             config.gps_mode,
             gps_fixed_coords,
         );

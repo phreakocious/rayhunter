@@ -42,6 +42,8 @@ pub enum RecordingStoreError {
     GpsStorageNotFound,
     #[error("Serialization error: {0}")]
     SerializationError(#[from] serde_json::Error),
+    #[error("Encryption failed: {0}")]
+    EncryptionError(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +127,10 @@ pub struct ManifestEntry {
     pub gps_mode: Option<GpsMode>,
     #[serde(default)]
     pub compressed: bool,
+    /// Whether this entry's Qmdl and Gps files were encrypted to the
+    /// configured age recipient and their plaintext removed.
+    #[serde(default)]
+    pub encrypted: bool,
 }
 
 impl ManifestEntry {
@@ -143,6 +149,7 @@ impl ManifestEntry {
             upload_time: None,
             gps_mode: Some(gps_mode),
             compressed: true,
+            encrypted: false,
         }
     }
 
@@ -272,6 +279,13 @@ impl RecordingStore {
                 stop_reason: None,
                 upload_time: None,
                 gps_mode: None,
+                // Recovery only scans for plaintext .qmdl/.qmdl.gz, so anything
+                // it finds is by definition unencrypted.
+                // ponytail: encrypted entries are invisible to recovery. If a
+                // manifest is lost on a device using encrypt_to, the .age files
+                // survive but must be reassociated by hand. Teach recover() the
+                // .age suffix if that turns out to bite anyone.
+                encrypted: false,
             });
         }
 
@@ -525,6 +539,51 @@ impl RecordingStore {
         Ok(())
     }
 
+    /// Encrypts a closed entry's sensitive files to `recipient` and shreds
+    /// their plaintext.
+    ///
+    /// FileKind::Analysis stays plaintext — it is what the user needs to read
+    /// on the device, and it carries findings rather than the raw subscriber
+    /// identifiers and location fixes in Qmdl and Gps.
+    pub async fn encrypt_entry(
+        &mut self,
+        name: &str,
+        recipient: &str,
+    ) -> Result<(), RecordingStoreError> {
+        const ENCRYPTED_KINDS: &[FileKind] = &[FileKind::Qmdl, FileKind::Gps];
+
+        let (idx, entry) = self
+            .entry_for_name(name)
+            .ok_or(RecordingStoreError::NoSuchEntryError)?;
+        if entry.encrypted {
+            return Ok(());
+        }
+        let compressed = entry.compressed;
+
+        for &kind in ENCRYPTED_KINDS {
+            let path = kind.get_filepath(name, &self.path, compressed);
+            if !path.exists() {
+                continue;
+            }
+            let recipient = recipient.to_string();
+            let path_for_task = path.clone();
+            let encrypted = tokio::task::spawn_blocking(move || {
+                crate::encryption::encrypt_file(&path_for_task, &recipient)
+            })
+            .await
+            .map_err(|e| RecordingStoreError::EncryptionError(e.to_string()))?
+            .map_err(|e| RecordingStoreError::EncryptionError(e.to_string()))?;
+
+            debug_assert!(encrypted.exists());
+            shred_file(&path)
+                .await
+                .map_err(RecordingStoreError::DeleteFileError)?;
+        }
+
+        self.manifest.entries[idx].encrypted = true;
+        self.write_manifest().await
+    }
+
     /// Deletes old entries to satisfy the configured retention limits.
     /// Returns the number of entries deleted.
     ///
@@ -624,6 +683,37 @@ async fn remove_file_if_exists(path: &Path) -> Result<(), io::Error> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         res => res,
     }
+}
+
+/// Overwrites a file with zeros before unlinking it.
+///
+/// ponytail: single-pass zero overwrite, not a secure erase. These devices use
+/// flash with wear-leveling, so the controller may never overwrite the physical
+/// pages backing the file and the original blocks can survive. This raises the
+/// cost of casual recovery and nothing more. The honest fix is not writing the
+/// plaintext in the first place — see `encrypt_to` in the config, which is why
+/// that option exists.
+async fn shred_file(path: &Path) -> Result<(), io::Error> {
+    let len = match tokio::fs::metadata(path).await {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+
+    if len > 0 {
+        let mut file = OpenOptions::new().write(true).open(path).await?;
+        let zeros = vec![0u8; 64 * 1024];
+        let mut remaining = len;
+        while remaining > 0 {
+            let chunk = std::cmp::min(remaining, zeros.len() as u64) as usize;
+            file.write_all(&zeros[..chunk]).await?;
+            remaining -= chunk as u64;
+        }
+        file.flush().await?;
+        file.sync_all().await?;
+    }
+
+    remove_file_if_exists(path).await
 }
 
 #[cfg(test)]
@@ -892,5 +982,92 @@ mod tests {
 
         let deleted = store.prune(None, None).await.unwrap();
         assert_eq!(deleted, 0, "unconfigured pruning must not delete anything");
+    }
+
+    #[tokio::test]
+    async fn test_shred_file_removes_the_file() {
+        let dir = make_temp_dir();
+        let path = dir.path().join("secret.qmdl");
+        tokio::fs::write(&path, vec![0xAAu8; 4096]).await.unwrap();
+
+        shred_file(&path).await.unwrap();
+        assert!(!path.exists(), "shred_file must unlink the file");
+    }
+
+    #[tokio::test]
+    async fn test_shred_file_is_ok_when_absent() {
+        let dir = make_temp_dir();
+        shred_file(&dir.path().join("nope.qmdl")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_encrypt_entry_encrypts_capture_and_gps_but_not_analysis() {
+        let dir = make_temp_dir();
+        let mut store = RecordingStore::create(dir.path()).await.unwrap();
+        store.new_entry(GpsMode::Disabled).await.unwrap();
+        let name = store.manifest.entries[0].name.clone();
+        let compressed = store.manifest.entries[0].compressed;
+        store.close_current_entry().await.unwrap();
+
+        let qmdl = FileKind::Qmdl.get_filepath(&name, dir.path(), compressed);
+        let gps = FileKind::Gps.get_filepath(&name, dir.path(), compressed);
+        let analysis = FileKind::Analysis.get_filepath(&name, dir.path(), compressed);
+        tokio::fs::write(&qmdl, b"imsi bytes").await.unwrap();
+        tokio::fs::write(&gps, b"lat lon").await.unwrap();
+        tokio::fs::write(&analysis, b"findings").await.unwrap();
+
+        let identity = age::x25519::Identity::generate();
+        store
+            .encrypt_entry(&name, &identity.to_public().to_string())
+            .await
+            .unwrap();
+
+        assert!(!qmdl.exists(), "plaintext capture must be shredded");
+        assert!(!gps.exists(), "plaintext GPS trace must be shredded");
+        assert!(
+            analysis.exists(),
+            "the analysis report must stay readable on-device",
+        );
+        assert_eq!(
+            tokio::fs::read(&analysis).await.unwrap(),
+            b"findings",
+            "the analysis report must be left untouched",
+        );
+
+        let qmdl_age = PathBuf::from({
+            let mut p = qmdl.as_os_str().to_owned();
+            p.push(".age");
+            p
+        });
+        assert!(qmdl_age.exists(), "ciphertext must exist at .age");
+        assert!(store.manifest.entries[0].encrypted);
+    }
+
+    /// The spec requires that a failed encryption leave the capture intact.
+    /// Losing a recording because encryption failed would be worse than
+    /// leaving it readable.
+    #[tokio::test]
+    async fn test_failed_encryption_preserves_plaintext_and_flag() {
+        let dir = make_temp_dir();
+        let mut store = RecordingStore::create(dir.path()).await.unwrap();
+        store.new_entry(GpsMode::Disabled).await.unwrap();
+        let name = store.manifest.entries[0].name.clone();
+        let compressed = store.manifest.entries[0].compressed;
+        store.close_current_entry().await.unwrap();
+
+        let qmdl = FileKind::Qmdl.get_filepath(&name, dir.path(), compressed);
+        tokio::fs::write(&qmdl, b"capture bytes").await.unwrap();
+
+        let res = store.encrypt_entry(&name, "not-an-age-key").await;
+        assert!(res.is_err(), "a malformed recipient must fail loudly");
+        assert!(
+            qmdl.exists(),
+            "a failed encryption must not destroy the capture",
+        );
+        assert_eq!(tokio::fs::read(&qmdl).await.unwrap(), b"capture bytes");
+        assert!(
+            !store.manifest.entries[0].encrypted,
+            "a failed encryption must leave encrypted: false",
+        );
     }
 }
