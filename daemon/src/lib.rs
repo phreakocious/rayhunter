@@ -1,4 +1,5 @@
 pub mod analysis;
+pub mod auth;
 pub mod battery;
 pub mod config;
 pub mod crypto_provider;

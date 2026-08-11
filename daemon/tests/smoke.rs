@@ -79,13 +79,17 @@ fn wait_for_port(port: u16, timeout: Duration) -> bool {
     false
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn daemon_serves_index_and_api() {
-    let port = pick_free_port();
+struct Daemon {
+    guard: DaemonGuard,
+    base: String,
+}
 
-    let tmp = TempDir::new().unwrap();
+/// Spawns a daemon in debug mode against a fresh store, with `extra_config`
+/// appended to the generated config.toml.
+fn spawn_daemon(tmp: &TempDir, extra_config: &str) -> Daemon {
+    let port = pick_free_port();
     let qmdl_dir = tmp.path().join("qmdl");
-    std::fs::create_dir(&qmdl_dir).unwrap();
+    std::fs::create_dir_all(&qmdl_dir).unwrap();
     // The daemon refuses to create a store in debug_mode, so seed an empty
     // manifest. See init_qmdl_store in daemon/src/main.rs.
     std::fs::write(qmdl_dir.join("manifest.toml"), "entries = []\n").unwrap();
@@ -94,9 +98,10 @@ async fn daemon_serves_index_and_api() {
     std::fs::write(
         &config_path,
         format!(
-            "qmdl_store_path = \"{}\"\nport = {}\ndebug_mode = true\n",
+            "qmdl_store_path = \"{}\"\nport = {}\ndebug_mode = true\n{}",
             qmdl_dir.display(),
             port,
+            extra_config,
         ),
     )
     .unwrap();
@@ -123,7 +128,7 @@ async fn daemon_serves_index_and_api() {
         });
     }
 
-    let mut guard = DaemonGuard {
+    let guard = DaemonGuard {
         child: Some(child),
         stderr: stderr_buf,
     };
@@ -139,15 +144,30 @@ async fn daemon_serves_index_and_api() {
     // daemon's production deps. The test process needs its own crypto provider.
     rayhunter_daemon::crypto_provider::install_default();
 
-    let client = reqwest::Client::builder()
+    Daemon {
+        guard,
+        base: format!("http://127.0.0.1:{port}"),
+    }
+}
+
+fn test_client() -> reqwest::Client {
+    reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
         .gzip(true)
         .build()
-        .unwrap();
-    let base = format!("http://127.0.0.1:{port}");
+        .unwrap()
+}
+
+const AUTH_CONFIG: &str = "auth_username = \"orca\"\nauth_password = \"stingray\"\n";
+
+#[tokio::test(flavor = "current_thread")]
+async fn daemon_serves_index_and_api() {
+    let tmp = TempDir::new().unwrap();
+    let mut daemon = spawn_daemon(&tmp, "");
+    let client = test_client();
 
     let resp = client
-        .get(format!("{base}/index.html"))
+        .get(format!("{}/index.html", daemon.base))
         .send()
         .await
         .expect("GET /index.html failed");
@@ -164,7 +184,7 @@ async fn daemon_serves_index_and_api() {
     );
 
     let resp = client
-        .get(format!("{base}/api/qmdl-manifest"))
+        .get(format!("{}/api/qmdl-manifest", daemon.base))
         .send()
         .await
         .expect("GET /api/qmdl-manifest failed");
@@ -174,12 +194,112 @@ async fn daemon_serves_index_and_api() {
         resp.status(),
     );
 
-    let status = guard
+    let status = daemon
+        .guard
         .shutdown(SHUTDOWN_TIMEOUT)
         .expect("waiting for daemon exit failed");
     assert!(
         status.success(),
         "daemon did not exit cleanly after SIGINT: {status}\n--- daemon stderr ---\n{}",
-        guard.stderr_dump(),
+        daemon.guard.stderr_dump(),
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn auth_unset_allows_anonymous_access() {
+    let tmp = TempDir::new().unwrap();
+    let mut daemon = spawn_daemon(&tmp, "");
+    let resp = test_client()
+        .get(format!("{}/api/qmdl-manifest", daemon.base))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200, "auth is off; anonymous must succeed");
+    daemon.guard.shutdown(SHUTDOWN_TIMEOUT).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn auth_set_rejects_missing_and_wrong_credentials() {
+    let tmp = TempDir::new().unwrap();
+    let mut daemon = spawn_daemon(&tmp, AUTH_CONFIG);
+    let client = test_client();
+    let url = format!("{}/api/qmdl-manifest", daemon.base);
+
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .expect("no-header request failed");
+    assert_eq!(resp.status(), 401, "no credentials must be rejected");
+    assert!(
+        resp.headers().contains_key("www-authenticate"),
+        "401 must carry a WWW-Authenticate header",
+    );
+
+    let resp = client
+        .get(&url)
+        .basic_auth("orca", Some("wrong"))
+        .send()
+        .await
+        .expect("wrong-password request failed");
+    assert_eq!(resp.status(), 401, "wrong password must be rejected");
+
+    let resp = client
+        .get(&url)
+        .basic_auth("wrong", Some("stingray"))
+        .send()
+        .await
+        .expect("wrong-user request failed");
+    assert_eq!(resp.status(), 401, "wrong username must be rejected");
+
+    daemon.guard.shutdown(SHUTDOWN_TIMEOUT).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn auth_set_accepts_correct_credentials_and_redacts_password() {
+    let tmp = TempDir::new().unwrap();
+    let mut daemon = spawn_daemon(&tmp, AUTH_CONFIG);
+    let client = test_client();
+
+    let resp = client
+        .get(format!("{}/api/qmdl-manifest", daemon.base))
+        .basic_auth("orca", Some("stingray"))
+        .send()
+        .await
+        .expect("authed request failed");
+    assert_eq!(resp.status(), 200, "correct credentials must succeed");
+
+    let raw = client
+        .get(format!("{}/api/config", daemon.base))
+        .basic_auth("orca", Some("stingray"))
+        .send()
+        .await
+        .expect("config request failed")
+        .text()
+        .await
+        .expect("could not read config body");
+    let body: serde_json::Value = serde_json::from_str(&raw).expect("config body was not JSON");
+    assert!(
+        body["auth_password"].is_null(),
+        "GET /api/config leaked auth_password: {raw}",
+    );
+    assert_eq!(
+        body["auth_username"], "orca",
+        "auth_username should still be visible so the UI can tell auth is on",
+    );
+
+    daemon.guard.shutdown(SHUTDOWN_TIMEOUT).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn auth_protects_static_files_too() {
+    let tmp = TempDir::new().unwrap();
+    let mut daemon = spawn_daemon(&tmp, AUTH_CONFIG);
+    let resp = test_client()
+        .get(format!("{}/index.html", daemon.base))
+        .send()
+        .await
+        .expect("static request failed");
+    assert_eq!(resp.status(), 401, "static files must be behind auth too");
+    daemon.guard.shutdown(SHUTDOWN_TIMEOUT).unwrap();
 }

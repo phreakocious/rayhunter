@@ -46,6 +46,11 @@ pub struct Config {
     pub qmdl_store_path: String,
     /// Listening port
     pub port: u16,
+    /// Username for web UI HTTP Basic auth. Auth is enforced only when both
+    /// this and auth_password are set to non-empty values.
+    pub auth_username: Option<String>,
+    /// Password for web UI HTTP Basic auth.
+    pub auth_password: Option<String>,
     /// Debug mode
     pub debug_mode: bool,
     /// Internal device name
@@ -128,6 +133,8 @@ impl Default for Config {
         Config {
             qmdl_store_path: "/data/rayhunter/qmdl".to_string(),
             port: 8080,
+            auth_username: None,
+            auth_password: None,
             debug_mode: false,
             device: Device::Orbic,
             ui_level: UiLevel::Subtle,

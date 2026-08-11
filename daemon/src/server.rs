@@ -150,6 +150,7 @@ pub async fn get_config(
 ) -> Result<Json<Config>, (StatusCode, String)> {
     let mut config = state.config.clone();
     config.wifi_password = None;
+    config.auth_password = None;
     Ok(Json(config))
 }
 
@@ -181,6 +182,13 @@ pub async fn set_config(
     config_to_write.wifi_ssid = None;
     config_to_write.wifi_password = None;
     config_to_write.wifi_security = None;
+
+    // GET /api/config redacts auth_password, so a client that round-trips the
+    // config sends it back as null. Carrying the running value forward stops
+    // that from silently disabling auth.
+    if config_to_write.auth_password.is_none() {
+        config_to_write.auth_password = state.config.auth_password.clone();
+    }
 
     let config_str = toml::to_string_pretty(&config_to_write).map_err(|err| {
         (

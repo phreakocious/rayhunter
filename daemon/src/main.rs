@@ -1,4 +1,5 @@
 mod analysis;
+mod auth;
 mod battery;
 mod config;
 mod crypto_provider;
@@ -100,7 +101,12 @@ async fn run_server(
     info!("spinning up server");
     let addr = SocketAddr::from(([0, 0, 0, 0], state.config.port));
     let listener = TcpListener::bind(&addr).await.unwrap();
-    let app = get_router().with_state(state);
+    let app = get_router()
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::auth::require_auth,
+        ))
+        .with_state(state);
 
     task_tracker.spawn(async move {
         info!("The orca is hunting for stingrays...");
@@ -205,6 +211,8 @@ async fn run_with_config(
     // eventually await all of them ending
     let task_tracker = TaskTracker::new();
     println!("R A Y H U N T E R 🐳");
+
+    crate::auth::warn_if_unauthenticated(&config);
 
     let store = init_qmdl_store(&config).await?;
     let analysis_status = AnalysisStatus::new(&store);
