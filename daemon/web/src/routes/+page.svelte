@@ -9,6 +9,7 @@
         GpsMode,
         type UpdateStatus,
         type GpsData,
+        type Config,
     } from '$lib/utils.svelte';
     import ManifestTable from '$lib/components/ManifestTable.svelte';
     import Card from '$lib/components/ManifestCard.svelte';
@@ -20,6 +21,7 @@
     import ConfigForm from '$lib/components/ConfigForm.svelte';
     import ActionErrors from '$lib/components/ActionErrors.svelte';
     import ClockDriftAlert from '$lib/components/ClockDriftAlert.svelte';
+    import AuthWarning from '$lib/components/AuthWarning.svelte';
     import LogView from '$lib/components/LogView.svelte';
     import UpdateNotice from '$lib/components/UpdateNotice.svelte';
 
@@ -35,6 +37,7 @@
     let gps_data: GpsData | null = $state(null);
     let gps_mode: GpsMode = $state(GpsMode.Disabled);
     let update_status: UpdateStatus | null = $state(null);
+    let config: Config | null = $state(null);
     $effect(() => {
         const interval = setInterval(async () => {
             try {
@@ -60,7 +63,7 @@
                     console.error('Error fetching update status:', error);
                     update_status = null;
                 }
-                const config = await get_config();
+                config = await get_config();
                 gps_mode = config.gps_mode;
                 gps_data = await get_gps();
                 update_error = undefined;
@@ -262,6 +265,7 @@
         </div>
     {/if}
     <ActionErrors />
+    <AuthWarning {config} />
     <ClockDriftAlert />
     <UpdateNotice status={update_status} />
     {#if loaded}

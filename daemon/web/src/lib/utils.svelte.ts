@@ -48,6 +48,10 @@ export function gps_mode_label(mode: GpsMode | undefined | null): string {
 
 export interface Config {
     device: string;
+    /** Username for web UI HTTP Basic auth, or null when auth is disabled. */
+    auth_username: string | null;
+    /** Always null over the wire: GET /api/config redacts it. */
+    auth_password: string | null;
     ui_level: number;
     colorblind_mode: boolean;
     key_input_mode: number;
