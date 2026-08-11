@@ -37,8 +37,26 @@
 </script>
 
 <tr class="{status_row_color} drop-shadow-sm">
-    <td class="p-2">{entry.name}</td>
-    <td class="p-2">{date_formatter.format(entry.start_time)}</td>
+    <td class="p-2">
+        {entry.name}
+        {#if entry.encrypted}
+            <span
+                class="ml-1 text-xs font-mono text-gray-600"
+                title="Capture and GPS trace are encrypted to your age recipient. Download the .age file and decrypt it off-device; pcap and re-analysis are unavailable."
+                >[enc]</span
+            >
+        {/if}
+    </td>
+    <td class="p-2">
+        {date_formatter.format(entry.start_time)}
+        {#if entry.time_source === 'unverified'}
+            <span
+                class="ml-1 text-xs text-yellow-700"
+                title="Unverified: these timestamps come from the device clock, which is set by the network. A network operator can manipulate them. Sync the clock to mark them verified."
+                >⚠</span
+            >
+        {/if}
+    </td>
     <td class="p-2"
         >{(entry.last_message_time && date_formatter.format(entry.last_message_time)) || 'N/A'}</td
     >

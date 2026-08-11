@@ -46,6 +46,24 @@ pub enum RecordingStoreError {
     EncryptionError(String),
 }
 
+/// Where an entry's timestamps came from.
+///
+/// Two states, not three. An earlier draft distinguished "unsynced" from
+/// "network-supplied", but the daemon cannot tell whether the system clock was
+/// set by NITZ or left at its power-on default — no code path observes this. A
+/// distinction the code cannot make must not appear in the data model.
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TimeSource {
+    /// No human has set the offset. Timestamps come from the device clock,
+    /// which on these devices is set by the network.
+    #[default]
+    Unverified,
+    /// A human set the offset via POST /api/time-offset.
+    Manual,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
     Qmdl,
@@ -131,6 +149,9 @@ pub struct ManifestEntry {
     /// configured age recipient and their plaintext removed.
     #[serde(default)]
     pub encrypted: bool,
+    /// Provenance of this entry's timestamps.
+    #[serde(default)]
+    pub time_source: TimeSource,
 }
 
 impl ManifestEntry {
@@ -150,6 +171,11 @@ impl ManifestEntry {
             gps_mode: Some(gps_mode),
             compressed: true,
             encrypted: false,
+            time_source: if rayhunter::clock::is_manually_set() {
+                TimeSource::Manual
+            } else {
+                TimeSource::Unverified
+            },
         }
     }
 
@@ -286,6 +312,8 @@ impl RecordingStore {
                 // survive but must be reassociated by hand. Teach recover() the
                 // .age suffix if that turns out to bite anyone.
                 encrypted: false,
+                // Recovered from filesystem mtimes, so provenance is unknown.
+                time_source: TimeSource::Unverified,
             });
         }
 
@@ -696,6 +724,56 @@ impl RecordingStore {
     }
 }
 
+/// Name of the file holding the persisted clock offset, inside the store dir.
+const CLOCK_OFFSET_FILE: &str = "clock_offset";
+
+/// Writes the clock offset so it survives a reboot.
+pub async fn save_clock_offset(store_path: &Path, offset_seconds: i64) -> Result<(), io::Error> {
+    tokio::fs::write(
+        store_path.join(CLOCK_OFFSET_FILE),
+        offset_seconds.to_string(),
+    )
+    .await
+}
+
+/// Reads a persisted clock offset from `<store>/clock_offset`.
+///
+/// Pure read: it does NOT apply the offset. `apply_saved_clock_offset` does
+/// that. Keeping the parse free of the global side effect is what lets this be
+/// tested without every other test in the binary inheriting a shifted clock.
+///
+/// A missing or corrupt file yields None and is never fatal — refusing to boot
+/// because a timestamp hint is unreadable would be a worse failure.
+pub async fn read_clock_offset(store_path: &Path) -> Option<i64> {
+    let offset_path = store_path.join(CLOCK_OFFSET_FILE);
+    let contents = match tokio::fs::read_to_string(&offset_path).await {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == ErrorKind::NotFound => return None,
+        Err(e) => {
+            warn!("failed to read clock offset from {offset_path:?}: {e}");
+            return None;
+        }
+    };
+    match contents.trim().parse::<i64>() {
+        Ok(seconds) => Some(seconds),
+        Err(e) => {
+            warn!("ignoring unparseable clock offset in {offset_path:?}: {e}");
+            None
+        }
+    }
+}
+
+/// Restores a persisted clock offset at boot.
+///
+/// These devices have no RTC, so without this the offset resets to zero on
+/// every reboot and timestamps silently fall back to network-supplied time.
+pub async fn apply_saved_clock_offset(store_path: &Path) {
+    if let Some(seconds) = read_clock_offset(store_path).await {
+        rayhunter::clock::set_offset(TimeDelta::seconds(seconds));
+        info!("restored clock offset of {seconds}s");
+    }
+}
+
 /// The age-encrypted sibling of a plaintext path: `foo.qmdl` -> `foo.qmdl.age`.
 pub fn age_path(path: &Path) -> PathBuf {
     let mut p = path.as_os_str().to_owned();
@@ -1094,5 +1172,47 @@ mod tests {
             !store.manifest.entries[0].encrypted,
             "a failed encryption must leave encrypted: false",
         );
+    }
+
+    #[tokio::test]
+    async fn test_read_clock_offset_round_trips() {
+        let dir = make_temp_dir();
+        save_clock_offset(dir.path(), -3600).await.unwrap();
+        assert_eq!(read_clock_offset(dir.path()).await, Some(-3600));
+    }
+
+    #[tokio::test]
+    async fn test_read_clock_offset_ignores_a_corrupt_file() {
+        let dir = make_temp_dir();
+        tokio::fs::write(dir.path().join("clock_offset"), "not a number")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_clock_offset(dir.path()).await,
+            None,
+            "a corrupt offset file must be ignored, not fatal",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_clock_offset_is_none_when_absent() {
+        let dir = make_temp_dir();
+        assert_eq!(read_clock_offset(dir.path()).await, None);
+    }
+
+    /// Reads the live flag rather than asserting a fixed value: the clock is
+    /// process-global and sibling tests in this binary may have set it.
+    #[tokio::test]
+    async fn test_new_entry_records_time_source() {
+        let dir = make_temp_dir();
+        let mut store = RecordingStore::create(dir.path()).await.unwrap();
+        store.new_entry(GpsMode::Disabled).await.unwrap();
+
+        let expected = if rayhunter::clock::is_manually_set() {
+            TimeSource::Manual
+        } else {
+            TimeSource::Unverified
+        };
+        assert_eq!(store.manifest.entries[0].time_source, expected);
     }
 }

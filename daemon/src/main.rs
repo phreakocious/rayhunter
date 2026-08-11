@@ -214,6 +214,8 @@ async fn run_with_config(
     println!("R A Y H U N T E R 🐳");
 
     crate::auth::warn_if_unauthenticated(&config);
+    crate::qmdl_store::apply_saved_clock_offset(std::path::Path::new(&config.qmdl_store_path))
+        .await;
 
     let store = init_qmdl_store(&config).await?;
     let analysis_status = AnalysisStatus::new(&store);

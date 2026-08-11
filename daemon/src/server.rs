@@ -353,8 +353,20 @@ pub async fn get_time() -> Json<TimeResponse> {
     summary = "Set time offset",
     description = "Set the difference (in seconds) between the system time and the adjusted time for Rayhunter."
 ))]
-pub async fn set_time_offset(Json(req): Json<SetTimeOffsetRequest>) -> StatusCode {
+pub async fn set_time_offset(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<SetTimeOffsetRequest>,
+) -> StatusCode {
     rayhunter::clock::set_offset(chrono::TimeDelta::seconds(req.offset_seconds));
+
+    // Persist so the offset survives a reboot. These devices have no RTC, so
+    // without this the clock silently falls back to network-supplied time.
+    let store_path = state.qmdl_store_lock.read().await.path.clone();
+    if let Err(e) = crate::qmdl_store::save_clock_offset(&store_path, req.offset_seconds).await {
+        // The in-memory offset still applies for this boot, so this is a
+        // warning rather than a failure.
+        warn!("failed to persist clock offset under {store_path:?}: {e}");
+    }
     StatusCode::OK
 }
 

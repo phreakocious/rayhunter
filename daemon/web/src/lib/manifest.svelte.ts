@@ -15,7 +15,12 @@ interface JsonManifestEntry {
     stop_reason: string | null;
     upload_time: string | null;
     gps_mode: GpsMode | null;
+    encrypted: boolean;
+    time_source: TimeSource;
 }
+
+/** Mirrors TimeSource in daemon/src/qmdl_store.rs. */
+export type TimeSource = 'unverified' | 'manual';
 
 export class Manifest {
     public entries: ManifestEntry[] = [];
@@ -64,6 +69,8 @@ export class ManifestEntry {
     public stop_reason: string | undefined = $state(undefined);
     public upload_time: Date | undefined = $state(undefined);
     public gps_mode: GpsMode | undefined = $state(undefined);
+    public encrypted = $state(false);
+    public time_source: TimeSource = $state('unverified');
 
     constructor(json: JsonManifestEntry) {
         this.name = json.name;
@@ -81,6 +88,8 @@ export class ManifestEntry {
         if (json.gps_mode !== null) {
             this.gps_mode = json.gps_mode;
         }
+        this.encrypted = json.encrypted ?? false;
+        this.time_source = json.time_source ?? 'unverified';
     }
 
     get_readable_qmdl_size(): string {
