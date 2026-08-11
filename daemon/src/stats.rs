@@ -24,6 +24,10 @@ pub struct SystemStats {
     pub runtime_metadata: RuntimeMetadata,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub battery_status: Option<BatteryState>,
+    /// Diag log types captured but not converted to gsmtap, as
+    /// (log_code, count) sorted most frequent first. Non-empty means Rayhunter
+    /// recorded frames it has no analyzer for.
+    pub dropped_log_types: Vec<(u16, u64)>,
 }
 
 impl SystemStats {
@@ -32,6 +36,7 @@ impl SystemStats {
             disk_stats: DiskStats::new(qmdl_path)?,
             memory_stats: MemoryStats::new(device).await?,
             runtime_metadata: RuntimeMetadata::new(),
+            dropped_log_types: rayhunter::gsmtap::parser::dropped_log_types(),
             battery_status: match get_battery_status(device).await {
                 Ok(status) => Some(status),
                 Err(RayhunterError::FunctionNotSupportedForDeviceError) => None,

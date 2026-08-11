@@ -2,6 +2,8 @@ use crate::diag::Message;
 use crate::diag::diaglog::{LogBody, Nas4GMessageDirection, Timestamp};
 use crate::gsmtap::mac::mac_subpacket_to_gsmtap;
 use crate::gsmtap::{GsmtapHeader, GsmtapMessage, GsmtapType, LteNasSubtype, LteRrcSubtype};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use log::{debug, warn};
 use thiserror::Error;
@@ -16,14 +18,51 @@ pub enum GsmtapParserError {
     InvalidLteMacRachResponse(String),
 }
 
+/// Counts of diag log types the gsmtap sink could not convert, keyed by log
+/// code.
+///
+/// ponytail: one global mutex, updated once per dropped frame. Contention is a
+/// non-issue at diag frame rates; if it ever shows up in a profile, shard by
+/// log code or switch to per-code atomics.
+static DROPPED: OnceLock<Mutex<HashMap<u16, u64>>> = OnceLock::new();
+
+fn dropped_map() -> &'static Mutex<HashMap<u16, u64>> {
+    DROPPED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Records that a frame with this log type was captured but not converted.
+pub fn record_dropped_log_type(log_type: u16) {
+    let mut map = dropped_map().lock().unwrap();
+    *map.entry(log_type).or_insert(0) += 1;
+}
+
+/// Returns (log_type, count) for every dropped log type, most frequent first.
+///
+/// A non-empty result means Rayhunter recorded frames it has no analyzer for.
+/// LOG_NR_RRC_OTA_MSG_LOG_C (0xb821) is the notable one: it is in the diag log
+/// mask but `log_to_gsmtap` has no arm for it, so 5G frames are captured and
+/// dropped. Surfacing the count turns a silent drop into a visible one.
+pub fn dropped_log_types() -> Vec<(u16, u64)> {
+    let map = dropped_map().lock().unwrap();
+    let mut counts: Vec<(u16, u64)> = map.iter().map(|(k, v)| (*k, *v)).collect();
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    counts
+}
+
 pub fn parse(msg: Message) -> Result<Option<(Timestamp, GsmtapMessage)>, GsmtapParserError> {
     if let Message::Log {
-        timestamp, body, ..
+        timestamp,
+        log_type,
+        body,
+        ..
     } = msg
     {
         match log_to_gsmtap(body)? {
             Some(msg) => Ok(Some((timestamp, msg))),
-            None => Ok(None),
+            None => {
+                record_dropped_log_type(log_type);
+                Ok(None)
+            }
         }
     } else {
         Ok(None)
@@ -199,5 +238,41 @@ mod tests {
         };
         // This would panic before the fix with "bit size of input is larger than bit requested size"
         assert!(msg.to_bytes().is_ok());
+    }
+
+    #[test]
+    fn test_unhandled_log_types_are_counted() {
+        // 0xb821 is LOG_NR_RRC_OTA_MSG_LOG_C. It is in the diag log mask
+        // (lib/src/diag_device.rs) but log_to_gsmtap has no arm for it, so it
+        // is silently dropped. This counter makes the drop visible instead.
+        let before = dropped_log_types()
+            .into_iter()
+            .find(|(code, _)| *code == 0xb821)
+            .map(|(_, count)| count)
+            .unwrap_or(0);
+
+        record_dropped_log_type(0xb821);
+
+        let after = dropped_log_types()
+            .into_iter()
+            .find(|(code, _)| *code == 0xb821)
+            .map(|(_, count)| count)
+            .expect("0xb821 must appear in the drop counts");
+        assert_eq!(after, before + 1);
+    }
+
+    #[test]
+    fn test_dropped_log_types_is_sorted_by_count_descending() {
+        record_dropped_log_type(0xdead);
+        record_dropped_log_type(0xbeef);
+        record_dropped_log_type(0xbeef);
+
+        let counts = dropped_log_types();
+        for pair in counts.windows(2) {
+            assert!(
+                pair[0].1 >= pair[1].1,
+                "drop counts must be sorted descending: {counts:?}",
+            );
+        }
     }
 }

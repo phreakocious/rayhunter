@@ -11,6 +11,15 @@
         gps_mode?: GpsMode;
     } = $props();
 
+    // Frames the diag log mask subscribes to but no analyzer handles — most
+    // notably 0xb821 (5G NR RRC). Surfacing the total keeps a green screen from
+    // reading as "nothing happened" when it means "we didn't look".
+    let dropped = $derived(stats.dropped_log_types ?? []);
+    let dropped_total = $derived(dropped.reduce((sum, [, count]) => sum + count, 0));
+    let dropped_detail = $derived(
+        dropped.map(([code, count]) => `0x${code.toString(16)}: ${count}`).join(', ')
+    );
+
     let battery_level = $derived(stats.battery_status ? stats.battery_status.level : 0);
     let bar_color = $derived.by(() => {
         if (stats.battery_status === undefined) {
@@ -114,6 +123,17 @@
                     </svg>
                 </td>
             </tr>
+            {#if dropped_total > 0}
+                <tr class="border-b border-gray-200">
+                    <td class="py-1 pr-4 text-gray-500 font-medium">Captured, not analyzed</td>
+                    <td class="py-1" title={dropped_detail}>
+                        {dropped_total} frames
+                        <a href="/doc/what-rayhunter-sees.html" class="ml-1 text-xs underline"
+                            >why?</a
+                        >
+                    </td>
+                </tr>
+            {/if}
             {#if gps_mode !== GpsMode.Disabled}
                 <tr class="border-b border-gray-200">
                     <td class="py-1 pr-4 text-gray-500 font-medium">GPS Mode</td>

@@ -3,6 +3,8 @@ export interface SystemStats {
     memory_stats: MemoryStats;
     runtime_metadata: RuntimeMetadata;
     battery_status?: BatteryStatus;
+    /** [log_code, count] for diag frames captured but never analyzed. */
+    dropped_log_types: [number, number][];
 }
 
 export interface RuntimeMetadata {
