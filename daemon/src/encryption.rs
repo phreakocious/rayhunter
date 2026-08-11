@@ -36,9 +36,7 @@ pub fn encrypt_file(plaintext: &Path, recipient: &str) -> Result<PathBuf, Encryp
 
     let data = std::fs::read(plaintext).map_err(EncryptionError::ReadError)?;
 
-    let mut out_path = plaintext.as_os_str().to_owned();
-    out_path.push(".age");
-    let out_path = PathBuf::from(out_path);
+    let out_path = crate::qmdl_store::age_path(plaintext);
 
     // Write to a temp file and rename, so an interrupted encryption never
     // leaves a truncated .age that looks complete.

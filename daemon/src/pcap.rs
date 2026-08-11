@@ -50,6 +50,13 @@ pub async fn get_pcap(
             "QMDL file is empty, try again in a bit!".to_string(),
         ));
     }
+    if qmdl_store.is_file_encrypted(entry_index, FileKind::Qmdl) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "this recording is encrypted; download the .age file and decrypt it off-device"
+                .to_string(),
+        ));
+    }
     let qmdl_file = qmdl_store
         .open_file(entry_index, FileKind::Qmdl)
         .await

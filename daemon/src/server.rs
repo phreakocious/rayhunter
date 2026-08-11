@@ -87,6 +87,15 @@ pub async fn get_qmdl(
             )
         })?
         .ok_or((StatusCode::NOT_FOUND, "QMDL file not found".to_string()))?;
+
+    let headers = [(CONTENT_TYPE, "application/octet-stream")];
+
+    // Encrypted entries are streamed as-is. The device holds no private key,
+    // so it cannot parse the ciphertext even if it wanted to.
+    if qmdl_store.is_file_encrypted(entry_index, FileKind::Qmdl) {
+        return Ok((headers, Body::from_stream(ReaderStream::new(qmdl_file))).into_response());
+    }
+
     let qmdl_reader = QmdlMessageReader::new(qmdl_file).await.map_err(|err| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -94,7 +103,6 @@ pub async fn get_qmdl(
         )
     })?;
 
-    let headers = [(CONTENT_TYPE, "application/octet-stream")];
     let body = Body::from_stream(qmdl_reader.into_qmdl_stream());
     Ok((headers, body).into_response())
 }
@@ -407,6 +415,11 @@ pub async fn get_zip(
                     continue;
                 };
 
+                let encrypted = {
+                    let qmdl_store = qmdl_store_lock.read().await;
+                    qmdl_store.is_file_encrypted(entry_index, file_kind)
+                };
+
                 /*
                  * `qmdl_compressed` is always false here because even if the
                  * QMDL was already compressed, we decompress it before zipping.
@@ -418,28 +431,35 @@ pub async fn get_zip(
                  * 2. Zipping an already-GZIP'd file is redundant and
                  *    inconvenient for the user.
                  */
-                let zip_entry = ZipEntryBuilder::new(
-                    file_kind.get_filename(&qmdl_idx, false).into(),
-                    Compression::Stored,
-                );
+                let mut zip_name = file_kind.get_filename(&qmdl_idx, false);
+                if encrypted {
+                    zip_name.push_str(".age");
+                }
+                let zip_entry = ZipEntryBuilder::new(zip_name.into(), Compression::Stored);
                 // FuturesAsyncWriteCompatExt::compat_write because async-zip's entrystream does
                 // not impl tokio's AsyncWrite, but only future's AsyncWrite. This can be removed
                 // once https://github.com/Majored/rs-async-zip/pull/160 is released.
                 let mut entry_writer = zip.write_entry_stream(zip_entry).await?.compat_write();
 
-                if file_kind == FileKind::Qmdl {
+                if file_kind == FileKind::Qmdl && !encrypted {
                     let reader = QmdlMessageReader::new(&mut file).await?;
                     let stream = reader.into_qmdl_stream();
                     let mut reader = pin!(stream.into_async_read().compat());
                     copy(&mut reader, &mut entry_writer).await?;
                 } else {
+                    // Ciphertext (and non-QMDL files) copy through verbatim.
                     copy(&mut file, &mut entry_writer).await?;
                 }
                 entry_writer.into_inner().close().await?;
             }
 
-            // Add PCAP file
-            {
+            // Add PCAP file. Skipped for encrypted entries: PCAP conversion
+            // needs to parse the QMDL, and the device cannot decrypt it.
+            let entry_encrypted = {
+                let qmdl_store = qmdl_store_lock.read().await;
+                qmdl_store.is_file_encrypted(entry_index, FileKind::Qmdl)
+            };
+            if !entry_encrypted {
                 let entry =
                     ZipEntryBuilder::new(format!("{qmdl_idx}.pcapng").into(), Compression::Stored);
                 let mut entry_writer = zip.write_entry_stream(entry).await?.compat_write();

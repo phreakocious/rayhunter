@@ -150,6 +150,15 @@ async fn perform_analysis(
         let (entry_index, _) = qmdl_store
             .entry_for_name(name)
             .ok_or(format!("failed to find QMDL store entry for {name}"))?;
+        // Bail out BEFORE clear_and_open_entry_analysis. That call truncates
+        // the existing report, and for an encrypted entry we would then fail to
+        // parse the ciphertext — destroying the only plaintext artifact the
+        // user has left and replacing it with nothing.
+        if qmdl_store.is_file_encrypted(entry_index, FileKind::Qmdl) {
+            return Err(format!(
+                "recording {name} is encrypted; decrypt the .age file off-device and re-analyze there"
+            ));
+        }
         let analysis_file = qmdl_store
             .clear_and_open_entry_analysis(entry_index)
             .await

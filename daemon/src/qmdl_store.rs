@@ -345,13 +345,27 @@ impl RecordingStore {
         Ok((qmdl_file, analysis_file))
     }
 
+    /// True when this entry's file of the given kind is stored as age
+    /// ciphertext rather than plaintext. Callers that parse file contents
+    /// (QMDL readers, PCAP conversion, re-analysis) must check this first.
+    pub fn is_file_encrypted(&self, entry_index: usize, file_kind: FileKind) -> bool {
+        let entry = &self.manifest.entries[entry_index];
+        // FileKind::Analysis is deliberately left plaintext by encrypt_entry.
+        entry.encrypted && !matches!(file_kind, FileKind::Analysis)
+    }
+
     pub async fn open_file(
         &self,
         entry_index: usize,
         file_kind: FileKind,
     ) -> Result<Option<File>, RecordingStoreError> {
         let entry = &self.manifest.entries[entry_index];
-        let filepath = file_kind.get_filepath(&entry.name, &self.path, entry.compressed);
+        let plaintext = file_kind.get_filepath(&entry.name, &self.path, entry.compressed);
+        let filepath = if self.is_file_encrypted(entry_index, file_kind) {
+            age_path(&plaintext)
+        } else {
+            plaintext
+        };
 
         match File::open(&filepath).await {
             Ok(file) => Ok(Some(file)),
@@ -532,9 +546,11 @@ impl RecordingStore {
                 &self.path,
                 entry_to_delete.compressed,
             );
-            remove_file_if_exists(&filepath)
-                .await
-                .map_err(RecordingStoreError::DeleteFileError)?;
+            for path in [filepath.clone(), age_path(&filepath)] {
+                shred_file(&path)
+                    .await
+                    .map_err(RecordingStoreError::DeleteFileError)?;
+            }
         }
         Ok(())
     }
@@ -659,12 +675,14 @@ impl RecordingStore {
         'entries: for entry in &self.manifest.entries {
             for &file_kind in FileKind::ALL {
                 let filepath = file_kind.get_filepath(&entry.name, &self.path, entry.compressed);
-                if let Err(e) = remove_file_if_exists(&filepath).await {
-                    log::warn!("failed to remove {filepath:?}: {e:?}");
-                    // Some error happened with deleting this entry, abort and go to the next one.
-                    // Also *keep* the manifest entry.
-                    keep.push(true);
-                    continue 'entries;
+                for path in [filepath.clone(), age_path(&filepath)] {
+                    if let Err(e) = shred_file(&path).await {
+                        log::warn!("failed to remove {path:?}: {e:?}");
+                        // Some error happened with deleting this entry, abort and go to the next one.
+                        // Also *keep* the manifest entry.
+                        keep.push(true);
+                        continue 'entries;
+                    }
                 }
             }
 
@@ -676,6 +694,13 @@ impl RecordingStore {
         self.write_manifest().await?;
         Ok(())
     }
+}
+
+/// The age-encrypted sibling of a plaintext path: `foo.qmdl` -> `foo.qmdl.age`.
+pub fn age_path(path: &Path) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(".age");
+    PathBuf::from(p)
 }
 
 async fn remove_file_if_exists(path: &Path) -> Result<(), io::Error> {
