@@ -155,10 +155,13 @@ describe('coverage join', () => {
                 name: 'Null Cipher',
                 description: '',
                 version: 1,
-                inputs: ['SecurityModeCommand', 'Other RRC'],
+                inputs: ['SecurityModeCommand', 'RRCConnectionReconfiguration'],
             },
         ];
-        const counts = coverage_counts(analyzers, { SecurityModeCommand: 9, 'Other RRC': 4 });
+        const counts = coverage_counts(analyzers, {
+            SecurityModeCommand: 9,
+            RRCConnectionReconfiguration: 4,
+        });
         expect(counts['Null Cipher']).toBe(13);
     });
 });

@@ -2,7 +2,13 @@
     import type { CellObservation } from '$lib/analysis.svelte';
     let { cells, dropped }: { cells: CellObservation[]; dropped: number } = $props();
 
-    const time_formatter = new Intl.DateTimeFormat(undefined, { timeStyle: 'medium' });
+    // The date is not decoration: these devices have no RTC, their clock is
+    // often `unverified`, and a capture can cross midnight. A bare time makes a
+    // 1980 timestamp look plausible.
+    const time_formatter = new Intl.DateTimeFormat(undefined, {
+        dateStyle: 'short',
+        timeStyle: 'medium',
+    });
     const fmt = (iso: string) => time_formatter.format(new Date(iso));
     const hex4 = (n: number) => n.toString(16).padStart(4, '0');
 </script>

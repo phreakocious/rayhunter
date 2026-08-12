@@ -121,7 +121,7 @@
                                     <span class="text-amber-700 font-semibold">— 0 checked</span>
                                 {:else}
                                     <span class="text-gray-600"
-                                        >— {counts[analyzer.name]} checked</span
+                                        >— {counts[analyzer.name].toLocaleString()} checked</span
                                     >
                                 {/if}
                             {/if}

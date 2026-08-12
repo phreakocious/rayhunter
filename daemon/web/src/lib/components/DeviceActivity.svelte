@@ -2,7 +2,11 @@
     import type { MoSms } from '$lib/analysis.svelte';
     let { sms, dropped }: { sms: MoSms[]; dropped: number } = $props();
 
-    const time_formatter = new Intl.DateTimeFormat(undefined, { timeStyle: 'medium' });
+    // Date included deliberately: see the same note in CellsTable.svelte.
+    const time_formatter = new Intl.DateTimeFormat(undefined, {
+        dateStyle: 'short',
+        timeStyle: 'medium',
+    });
     const fmt = (iso: string) => time_formatter.format(new Date(iso));
 </script>
 
