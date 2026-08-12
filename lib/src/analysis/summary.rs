@@ -10,7 +10,7 @@ use chrono::{DateTime, FixedOffset};
 use serde::Serialize;
 use telcom_parser::lte_rrc::{
     BCCH_DL_SCH_Message, BCCH_DL_SCH_MessageType, BCCH_DL_SCH_MessageType_c1, DL_DCCH_Message,
-    DL_DCCH_MessageType, DL_DCCH_MessageType_c1,
+    DL_DCCH_MessageType, DL_DCCH_MessageType_c1, SystemInformationBlockType1,
 };
 
 use super::information_element::{InformationElement, LteInformationElement};
@@ -39,6 +39,31 @@ pub struct ObservationContext {
     pub uplink: Option<bool>,
 }
 
+/// Maximum cells retained. 256 rows is ~30 KB serialized, rewritten every 30 s.
+///
+// ponytail: first-N with an overflow counter. Upgrade to LRU by `last_seen` if
+// long drives make the early cells the uninteresting ones.
+const MAX_CELLS: usize = 256;
+
+#[derive(Serialize, Debug)]
+pub struct CellObservation {
+    /// Unmasked. See `gsmtap::parser::observation_metadata`.
+    pub arfcn: Option<u32>,
+    /// Every PLMN the cell advertises. AT&T cells carry both 310-410 and
+    /// 313-100 (FirstNet) in one SIB1.
+    pub plmns: Vec<String>,
+    pub tac: u16,
+    /// 28-bit ECI. eNodeB is `eci >> 8`, cell is `eci & 0xff`.
+    pub eci: u32,
+    pub band: Option<u8>,
+    /// A change here means the cell's SIBs changed. 3GPP provides this field
+    /// for exactly that purpose, which is what makes the dedup safe.
+    pub info_value_tag: u8,
+    pub first_seen: DateTime<FixedOffset>,
+    pub last_seen: DateTime<FixedOffset>,
+    pub sib1_count: u64,
+}
+
 #[derive(Serialize, Default, Debug)]
 pub struct CaptureSummary {
     /// Every message kind seen, by stable human label.
@@ -50,6 +75,11 @@ pub struct CaptureSummary {
     pub uplink_messages: u64,
     pub downlink_messages: u64,
     pub unknown_direction_messages: u64,
+    pub cells: Vec<CellObservation>,
+    /// Observations discarded after the cap — NOT distinct cells. Past the cap
+    /// the same unrepresented cell increments this on every sighting, and SIB1
+    /// repeats thousands of times per capture.
+    pub cell_observations_dropped: u64,
 }
 
 impl CaptureSummary {
@@ -63,7 +93,63 @@ impl CaptureSummary {
             Some(false) => self.downlink_messages += 1,
             None => self.unknown_direction_messages += 1,
         }
+        // classify() only returns a label; reaching the SIB1 payload itself
+        // means matching the same chain again. See incomplete_sib.rs for the
+        // same destructuring.
+        if label == SIB1
+            && let InformationElement::LTE(lte) = ie
+            && let LteInformationElement::BcchDlSch(msg) = &**lte
+            && let BCCH_DL_SCH_MessageType::C1(c1) = &msg.message
+            && let BCCH_DL_SCH_MessageType_c1::SystemInformationBlockType1(sib1) = c1
+        {
+            self.record_cell(sib1, ctx);
+        }
     }
+
+    fn record_cell(&mut self, sib1: &SystemInformationBlockType1, ctx: &ObservationContext) {
+        let info = &sib1.cell_access_related_info;
+        let plmns = crate::analysis::util::format_plmn_list(&info.plmn_identity_list);
+        let eci = bits_to_u32(&info.cell_identity.0);
+        let tac = bits_to_u32(&info.tracking_area_code.0) as u16;
+        // An ECI is only unique within a PLMN, so the key is the ECGI plus the
+        // carrier. Reordering the advertised list yields a second row rather than
+        // a silent merge, which is the safe direction to fail.
+        let primary = plmns.first().cloned().unwrap_or_default();
+
+        // ponytail: O(n) scan, n <= 256. Index by key if profiling ever says so.
+        if let Some(existing) = self
+            .cells
+            .iter_mut()
+            .find(|c| c.eci == eci && c.arfcn == ctx.earfcn && c.plmns.first() == Some(&primary))
+        {
+            existing.last_seen = ctx.timestamp;
+            existing.sib1_count += 1;
+            existing.info_value_tag = sib1.system_info_value_tag.0;
+            return;
+        }
+        if self.cells.len() >= MAX_CELLS {
+            self.cell_observations_dropped += 1;
+            return;
+        }
+        self.cells.push(CellObservation {
+            arfcn: ctx.earfcn,
+            plmns,
+            tac,
+            eci,
+            // ponytail: freqBandIndicator 64 means "see multiBandInfoList-v9e0"
+            // and is recorded raw. Resolve the extension if the band column
+            // ever needs to be exact for band 66/71 cells.
+            band: Some(sib1.freq_band_indicator.0),
+            info_value_tag: sib1.system_info_value_tag.0,
+            first_seen: ctx.timestamp,
+            last_seen: ctx.timestamp,
+            sib1_count: 1,
+        });
+    }
+}
+
+fn bits_to_u32(bits: &bitvec::vec::BitVec<u8, bitvec::order::Msb0>) -> u32 {
+    bits.iter().fold(0u32, |acc, b| (acc << 1) | (*b as u32))
 }
 
 /// Returns a stable label and, where the channel implies it, the direction.
@@ -113,7 +199,17 @@ mod tests {
     use super::*;
     use pycrate_rs::nas::NASMessage;
     use telcom_parser::decode;
-    use telcom_parser::lte_rrc::UL_DCCH_Message;
+    use telcom_parser::lte_rrc::{
+        CellIdentity, FreqBandIndicator, MCC, MCC_MNC_Digit, MNC, PLMN_Identity, PLMN_IdentityInfo,
+        PLMN_IdentityInfoCellReservedForOperatorUse, PLMN_IdentityList, Q_RxLevMin,
+        SI_Periodicity_r12, SIB_MappingInfo, SchedulingInfo, SchedulingInfoList,
+        SystemInformationBlockType1CellAccessRelatedInfo,
+        SystemInformationBlockType1CellAccessRelatedInfoCellBarred,
+        SystemInformationBlockType1CellAccessRelatedInfoCsg_Indication,
+        SystemInformationBlockType1CellAccessRelatedInfoIntraFreqReselection,
+        SystemInformationBlockType1CellSelectionInfo, SystemInformationBlockType1Si_WindowLength,
+        SystemInformationBlockType1SystemInfoValueTag, TrackingAreaCode, UL_DCCH_Message,
+    };
 
     fn ctx(uplink: Option<bool>) -> ObservationContext {
         ObservationContext {
@@ -121,6 +217,99 @@ mod tests {
             earfcn: Some(2001),
             uplink,
         }
+    }
+
+    fn ctx_earfcn(earfcn: u32) -> ObservationContext {
+        ObservationContext {
+            timestamp: "2026-08-12T12:58:17.804Z".parse().unwrap(),
+            earfcn: Some(earfcn),
+            uplink: None,
+        }
+    }
+
+    fn digits(s: &str) -> Vec<MCC_MNC_Digit> {
+        s.chars()
+            .map(|c| MCC_MNC_Digit(c.to_digit(10).unwrap() as u8))
+            .collect()
+    }
+
+    fn plmn_info(mcc: &str, mnc: &str) -> PLMN_IdentityInfo {
+        PLMN_IdentityInfo {
+            plmn_identity: PLMN_Identity {
+                mcc: Some(MCC(digits(mcc))),
+                mnc: MNC(digits(mnc)),
+            },
+            cell_reserved_for_operator_use: PLMN_IdentityInfoCellReservedForOperatorUse(1),
+        }
+    }
+
+    /// Big-endian bit-packs `value`'s low `width` bits, matching how
+    /// `bits_to_u32` folds them back — inverse of that function, for building
+    /// fixtures rather than reading real captures.
+    fn bits_from_u32(value: u32, width: usize) -> bitvec::vec::BitVec<u8, bitvec::order::Msb0> {
+        let mut bits = bitvec::vec::BitVec::<u8, bitvec::order::Msb0>::with_capacity(width);
+        for i in (0..width).rev() {
+            bits.push((value >> i) & 1 == 1);
+        }
+        bits
+    }
+
+    /// Builds a SIB1 `InformationElement` advertising one or more PLMNs.
+    /// Every field outside `plmn_identity_list`, `tracking_area_code`,
+    /// `cell_identity` and `system_info_value_tag` is a fixed placeholder —
+    /// `record_cell` doesn't read them.
+    fn sib1_ie_multi(
+        plmns: &[(&str, &str)],
+        tac: u16,
+        eci: u32,
+        value_tag: u8,
+    ) -> InformationElement {
+        let sib1 = SystemInformationBlockType1 {
+            cell_access_related_info: SystemInformationBlockType1CellAccessRelatedInfo {
+                plmn_identity_list: PLMN_IdentityList(
+                    plmns.iter().map(|(mcc, mnc)| plmn_info(mcc, mnc)).collect(),
+                ),
+                tracking_area_code: TrackingAreaCode(bits_from_u32(tac as u32, 16)),
+                cell_identity: CellIdentity(bits_from_u32(eci, 28)),
+                cell_barred: SystemInformationBlockType1CellAccessRelatedInfoCellBarred(
+                    SystemInformationBlockType1CellAccessRelatedInfoCellBarred::NOT_BARRED,
+                ),
+                intra_freq_reselection:
+                    SystemInformationBlockType1CellAccessRelatedInfoIntraFreqReselection(
+                        SystemInformationBlockType1CellAccessRelatedInfoIntraFreqReselection::ALLOWED,
+                    ),
+                csg_indication: SystemInformationBlockType1CellAccessRelatedInfoCsg_Indication(
+                    false,
+                ),
+                csg_identity: None,
+            },
+            cell_selection_info: SystemInformationBlockType1CellSelectionInfo {
+                q_rx_lev_min: Q_RxLevMin(0),
+                q_rx_lev_min_offset: None,
+            },
+            p_max: None,
+            freq_band_indicator: FreqBandIndicator(1),
+            scheduling_info_list: SchedulingInfoList(vec![SchedulingInfo {
+                si_periodicity: SI_Periodicity_r12(SI_Periodicity_r12::RF8),
+                sib_mapping_info: SIB_MappingInfo(vec![]),
+            }]),
+            tdd_config: None,
+            si_window_length: SystemInformationBlockType1Si_WindowLength(
+                SystemInformationBlockType1Si_WindowLength::MS1,
+            ),
+            system_info_value_tag: SystemInformationBlockType1SystemInfoValueTag(value_tag),
+            non_critical_extension: None,
+        };
+        let msg = BCCH_DL_SCH_Message {
+            message: BCCH_DL_SCH_MessageType::C1(
+                BCCH_DL_SCH_MessageType_c1::SystemInformationBlockType1(sib1),
+            ),
+        };
+        InformationElement::LTE(Box::new(LteInformationElement::BcchDlSch(msg)))
+    }
+
+    fn sib1_ie(mcc: &str, mnc: &str, tac: u16, eci: u32, value_tag: u8) -> InformationElement {
+        sib1_ie_multi(&[(mcc, mnc)], tac, eci, value_tag)
     }
 
     /// DL_DCCH SecurityModeCommand, byte-for-byte from a real capture: frame 6 of
@@ -180,5 +369,103 @@ mod tests {
         assert_eq!(s.uplink_messages, 2);
         assert_eq!(s.downlink_messages, 1);
         assert_eq!(s.unknown_direction_messages, 0);
+    }
+
+    #[test]
+    fn repeated_sib1_collapses_to_one_row() {
+        // 3,419 SIB1s in the 08-11 capture were 29 distinct cells. The rest are
+        // byte-identical re-reads.
+        let mut s = CaptureSummary::default();
+        for _ in 0..3 {
+            s.observe(
+                &sib1_ie("310", "260", 0x787b, 0x44e2701, 21),
+                &ctx_earfcn(2001),
+            );
+        }
+        assert_eq!(s.cells.len(), 1);
+        assert_eq!(s.cells[0].sib1_count, 3);
+        assert_eq!(s.cells[0].plmns, vec!["310-260"]);
+        assert_eq!(s.cells[0].eci, 0x44e2701);
+    }
+
+    #[test]
+    fn changed_value_tag_updates_in_place() {
+        let mut s = CaptureSummary::default();
+        s.observe(
+            &sib1_ie("310", "260", 0x787b, 0x44e2701, 21),
+            &ctx_earfcn(2001),
+        );
+        s.observe(
+            &sib1_ie("310", "260", 0x787b, 0x44e2701, 22),
+            &ctx_earfcn(2001),
+        );
+        assert_eq!(s.cells.len(), 1);
+        assert_eq!(s.cells[0].info_value_tag, 22);
+        assert_eq!(s.cells[0].sib1_count, 2);
+    }
+
+    #[test]
+    fn same_eci_on_two_carriers_is_two_rows() {
+        // 44e27010 appeared on both EARFCN 2001 and 951 on 08-11.
+        let mut s = CaptureSummary::default();
+        s.observe(
+            &sib1_ie("310", "260", 0x787b, 0x44e2701, 21),
+            &ctx_earfcn(2001),
+        );
+        s.observe(
+            &sib1_ie("310", "260", 0x787b, 0x44e2701, 21),
+            &ctx_earfcn(951),
+        );
+        assert_eq!(s.cells.len(), 2);
+    }
+
+    #[test]
+    fn cross_plmn_collision_is_two_rows() {
+        // An ECI is only unique within a PLMN; the global identity is the ECGI.
+        let mut s = CaptureSummary::default();
+        s.observe(
+            &sib1_ie("310", "260", 0x787b, 0x44e2701, 21),
+            &ctx_earfcn(2001),
+        );
+        s.observe(
+            &sib1_ie("311", "480", 0x8905, 0x44e2701, 21),
+            &ctx_earfcn(2001),
+        );
+        assert_eq!(s.cells.len(), 2);
+    }
+
+    #[test]
+    fn multi_plmn_cell_keeps_all_plmns() {
+        let mut s = CaptureSummary::default();
+        s.observe(
+            &sib1_ie_multi(&[("310", "410"), ("313", "100")], 0x700d, 0xc864001, 3),
+            &ctx_earfcn(2100),
+        );
+        assert_eq!(s.cells[0].plmns, vec!["310-410", "313-100"]);
+    }
+
+    #[test]
+    fn cells_cap_at_256_and_count_observations() {
+        let mut s = CaptureSummary::default();
+        for i in 0..300u32 {
+            s.observe(&sib1_ie("310", "260", 0x787b, i, 1), &ctx_earfcn(2001));
+        }
+        assert_eq!(s.cells.len(), 256);
+        assert_eq!(s.cell_observations_dropped, 44);
+    }
+
+    #[test]
+    fn overflow_counter_counts_observations_not_cells() {
+        // One unrepresented cell seen many times increments the counter each time.
+        // The field name and the UI copy both say "observations" for this reason.
+        let mut s = CaptureSummary::default();
+        for i in 0..256u32 {
+            s.observe(&sib1_ie("310", "260", 0x787b, i, 1), &ctx_earfcn(2001));
+        }
+        for _ in 0..1000 {
+            s.observe(&sib1_ie("310", "260", 0x787b, 9999, 1), &ctx_earfcn(2001));
+        }
+        assert_eq!(s.cells.len(), 256);
+        assert_eq!(s.cell_observations_dropped, 1000);
     }
 }
