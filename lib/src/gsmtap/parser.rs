@@ -49,6 +49,33 @@ pub fn dropped_log_types() -> Vec<(u16, u64)> {
     counts
 }
 
+/// Reads the facts the capture summary needs but GSMTAP cannot carry.
+///
+/// Call this *before* [`parse`], which consumes the [`Message`].
+///
+/// GSMTAP v2's header allocates 14 bits to ARFCN plus one bit each for uplink
+/// and PCS band, so `parse` masks the EARFCN to `& 0x3FFF`. That is a property
+/// of the wire format, not a bug — but it aliases every cell above EARFCN 16383
+/// onto a low value (band 66's 67011 becomes 1475), so anything keyed on
+/// frequency needs the original.
+///
+/// Direction is only available here for NAS. RRC direction is recoverable from
+/// the channel (`UlCcch`/`UlDcch`), so this returns `None` for it rather than
+/// guessing.
+pub fn observation_metadata(msg: &Message) -> (Option<u32>, Option<bool>) {
+    let Message::Log { body, .. } = msg else {
+        return (None, None);
+    };
+    match body {
+        LogBody::LteRrcOtaMessage { packet, .. } => (Some(packet.get_earfcn()), None),
+        LogBody::Nas4GMessage { direction, .. } => (
+            None,
+            Some(matches!(direction, Nas4GMessageDirection::Uplink)),
+        ),
+        _ => (None, None),
+    }
+}
+
 pub fn parse(msg: Message) -> Result<Option<(Timestamp, GsmtapMessage)>, GsmtapParserError> {
     if let Message::Log {
         timestamp,
@@ -225,8 +252,99 @@ fn log_to_gsmtap(value: LogBody) -> Result<Option<GsmtapMessage>, GsmtapParserEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diag::diaglog::mac;
+    use crate::diag::diaglog::rrc::LteRrcOtaPacket;
     use crate::gsmtap::GsmtapType;
     use deku::DekuContainerWrite;
+
+    fn test_timestamp() -> Timestamp {
+        Timestamp { ts: 0 }
+    }
+
+    fn mac_packet_fixture() -> mac::Packet {
+        mac::Packet {
+            version: 1,
+            num_subpackets: 0,
+            subpackets: vec![],
+        }
+    }
+
+    fn lte_rrc_message_with_earfcn(earfcn: u32) -> Message {
+        Message::Log {
+            pending_msgs: 0,
+            outer_length: 0,
+            inner_length: 0,
+            log_type: 0xb0c0,
+            timestamp: test_timestamp(),
+            body: LogBody::LteRrcOtaMessage {
+                ext_header_version: 20,
+                packet: LteRrcOtaPacket::V8 {
+                    rrc_rel_maj: 14,
+                    rrc_rel_min: 48,
+                    bearer_id: 0,
+                    phy_cell_id: 160,
+                    earfcn,
+                    sfn_subfn: 0,
+                    pdu_num: 5,
+                    sib_mask: 0,
+                    len: 0,
+                    packet: vec![],
+                },
+            },
+        }
+    }
+
+    fn nas_message(direction: Nas4GMessageDirection) -> Message {
+        Message::Log {
+            pending_msgs: 0,
+            outer_length: 0,
+            inner_length: 0,
+            log_type: 0xb0e3,
+            timestamp: test_timestamp(),
+            body: LogBody::Nas4GMessage {
+                log_type: 0xb0e3,
+                direction,
+                ext_header_version: 0,
+                rrc_rel: 0,
+                rrc_version_minor: 0,
+                rrc_version_major: 0,
+                msg: vec![],
+            },
+        }
+    }
+
+    #[test]
+    fn observation_metadata_returns_unmasked_earfcn() {
+        // 67011 is a band 66 EARFCN. GSMTAP masks it to 67011 & 0x3FFF == 1475,
+        // which collides with a real band 3 EARFCN. The summary needs the original.
+        let msg = lte_rrc_message_with_earfcn(67011);
+        let (earfcn, uplink) = observation_metadata(&msg);
+        assert_eq!(earfcn, Some(67011));
+        assert_eq!(uplink, None); // RRC direction comes from the channel, not here
+    }
+
+    #[test]
+    fn observation_metadata_returns_nas_direction() {
+        let msg = nas_message(Nas4GMessageDirection::Uplink);
+        let (earfcn, uplink) = observation_metadata(&msg);
+        assert_eq!(earfcn, None);
+        assert_eq!(uplink, Some(true));
+    }
+
+    #[test]
+    fn observation_metadata_is_none_for_other_bodies() {
+        let msg = Message::Log {
+            pending_msgs: 0,
+            outer_length: 0,
+            inner_length: 0,
+            log_type: 0xb062,
+            timestamp: test_timestamp(),
+            body: LogBody::LteMacRachResponse {
+                packet: mac_packet_fixture(),
+            },
+        };
+        assert_eq!(observation_metadata(&msg), (None, None));
+    }
 
     #[test]
     fn test_arfcn_exceeding_14_bits_does_not_panic() {

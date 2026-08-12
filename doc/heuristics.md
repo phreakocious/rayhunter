@@ -2,6 +2,16 @@
 
 Rayhunter includes several analyzers to detect potential IMSI catcher activity. These can be enabled and disabled in your [configuration](./configuration.md) file.
 
+## Reading the numbers
+
+The ARFCN shown in an exported pcap is masked to 14 bits, because that is the
+width GSMTAP's header provides. Cells above EARFCN 16383 — LTE bands 66 and 71
+among them — therefore appear in Wireshark at a lower, wrong frequency: a band
+66 cell on 67011 shows as 1475. The capture summary reports the true EARFCN, so
+the two will legitimately disagree for those bands. A SIB1 with
+`freqBandIndicator: 64` is the giveaway; that value is the 3GPP sentinel for
+"the real band is above 64, see multiBandInfoList".
+
 ## Available Analyzers
 
 ### IMSI Requested (v3)
