@@ -669,6 +669,25 @@ mod tests {
     }
 
     #[test]
+    fn no_analyzer_declares_the_catch_all() {
+        // OTHER_RRC absorbs every unlabelled RRC message, so declaring it
+        // credits an analyzer with coverage of traffic it never inspects: on a
+        // real capture it made Null Cipher read "4,784 checked" while the
+        // analyzer had received no DlDcch at all. `declared_inputs_are_labels
+        // _the_summary_can_produce` cannot catch this, because OTHER_RRC is a
+        // legal label. Give the message its own label instead.
+        use crate::analysis::summary::OTHER_RRC;
+        let harness = Harness::new_with_config(&AnalyzerConfig::default());
+        for a in &harness.analyzers {
+            assert!(
+                !a.inputs().contains(&OTHER_RRC),
+                "{} declares the {OTHER_RRC} catch-all as an input",
+                a.get_name()
+            );
+        }
+    }
+
+    #[test]
     fn metadata_round_trips_inputs() {
         let harness = Harness::new_with_config(&AnalyzerConfig::default());
         let json = serde_json::to_string(&harness.get_metadata()).unwrap();

@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use super::analyzer::{Analyzer, Event, EventType};
 use super::information_element::{InformationElement, LteInformationElement};
-use super::summary::{OTHER_RRC, SIB1};
+use super::summary::{SIB1, SYSTEM_INFORMATION};
 use log::debug;
 use telcom_parser::lte_rrc::{
     BCCH_DL_SCH_MessageType, BCCH_DL_SCH_MessageType_c1, CellReselectionPriority,
@@ -64,7 +64,9 @@ impl Analyzer for LteSib6And7DowngradeAnalyzer {
     }
 
     fn inputs(&self) -> &'static [&'static str] {
-        &[SIB1, OTHER_RRC]
+        // SIB1 resets the per-cell state and emits the verdict;
+        // SystemInformation carries the SIB3/5/6/7 priorities it compares.
+        &[SIB1, SYSTEM_INFORMATION]
     }
 
     fn analyze_information_element(

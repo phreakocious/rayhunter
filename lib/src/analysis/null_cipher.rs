@@ -10,7 +10,7 @@ use telcom_parser::lte_rrc::{
 
 use super::analyzer::{Analyzer, Event, EventType};
 use super::information_element::{InformationElement, LteInformationElement};
-use super::summary::{OTHER_RRC, SECURITY_MODE_COMMAND};
+use super::summary::{RRC_CONNECTION_RECONFIGURATION, SECURITY_MODE_COMMAND};
 
 pub struct NullCipherAnalyzer {}
 
@@ -133,7 +133,7 @@ impl Analyzer for NullCipherAnalyzer {
     }
 
     fn inputs(&self) -> &'static [&'static str] {
-        &[SECURITY_MODE_COMMAND, OTHER_RRC]
+        &[SECURITY_MODE_COMMAND, RRC_CONNECTION_RECONFIGURATION]
     }
 
     fn analyze_information_element(
