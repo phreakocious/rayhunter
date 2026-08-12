@@ -18,6 +18,7 @@ use super::{
     nas_null_cipher::NasNullCipherAnalyzer,
     null_cipher::NullCipherAnalyzer,
     priority_2g_downgrade::LteSib6And7DowngradeAnalyzer,
+    summary::{CaptureSummary, ObservationContext},
     test_analyzer::TestAnalyzer,
     timing_advance::TimingAdvanceAnalyzer,
 };
@@ -328,6 +329,7 @@ impl<'de> Deserialize<'de> for AnalysisRow {
 pub struct Harness {
     analyzers: Vec<Box<dyn Analyzer + Send>>,
     packet_num: usize,
+    summary: CaptureSummary,
 }
 
 impl Default for Harness {
@@ -341,6 +343,7 @@ impl Harness {
         Self {
             analyzers: Vec::new(),
             packet_num: 0,
+            summary: CaptureSummary::default(),
         }
     }
 
@@ -387,6 +390,10 @@ impl Harness {
         self.analyzers.push(analyzer);
     }
 
+    pub fn summary(&self) -> &CaptureSummary {
+        &self.summary
+    }
+
     pub fn analyze_pcap_packet(&mut self, packet: EnhancedPacketBlock) -> AnalysisRow {
         self.packet_num += 1;
 
@@ -412,8 +419,15 @@ impl Harness {
             header: gsmtap_header,
             payload: packet_data.to_vec(),
         };
+        // This path re-analyzes an already-exported GSMTAP pcap, which carries
+        // neither the original diag EARFCN nor a NAS direction bit.
+        let ctx = ObservationContext {
+            timestamp: epoch + packet.timestamp,
+            earfcn: None,
+            uplink: None,
+        };
         row.events = match InformationElement::try_from(&gsmtap_message) {
-            Ok(element) => self.analyze_information_element(&element),
+            Ok(element) => self.analyze_information_element(&element, &ctx),
             Err(err) => {
                 let msg = format!(
                     "in packet {}, failed to convert gsmtap message to IE: {err:?}",
@@ -450,6 +464,10 @@ impl Harness {
             Message::Log { log_type, .. } => Some(*log_type),
             _ => None,
         };
+        // Also captured before parse() moves the message, and for the same
+        // reason: EARFCN and NAS direction live in the diag log body, which
+        // GSMTAP either masks (EARFCN) or drops entirely (direction).
+        let (earfcn, uplink) = gsmtap_parser::observation_metadata(&qmdl_message);
 
         // L1 timing has no GSMTAP encapsulation, so it would be dropped by
         // parse() below. Hand it to the analyzers here instead. This is the
@@ -466,7 +484,12 @@ impl Harness {
                 ul_sync_established: data.starting_dl_frame_timing_offs
                     != data.starting_ul_frame_timing_offs,
             });
-            row.events = self.analyze_information_element(&ie);
+            let ctx = ObservationContext {
+                timestamp: timestamp.to_datetime(),
+                earfcn,
+                uplink,
+            };
+            row.events = self.analyze_information_element(&ie, &ctx);
             return row;
         }
         let (timestamp, gsmtap_msg) = match gsmtap_parser::parse(qmdl_message) {
@@ -484,6 +507,11 @@ impl Harness {
             }
         };
         row.packet_timestamp = Some(timestamp.to_datetime());
+        let ctx = ObservationContext {
+            timestamp: timestamp.to_datetime(),
+            earfcn,
+            uplink,
+        };
 
         let element = match InformationElement::try_from(&gsmtap_msg) {
             Ok(element) => element,
@@ -493,7 +521,7 @@ impl Harness {
             }
         };
 
-        row.events = self.analyze_information_element(&element);
+        row.events = self.analyze_information_element(&element, &ctx);
         row
     }
 
@@ -505,11 +533,16 @@ impl Harness {
             .collect()
     }
 
-    fn analyze_information_element(&mut self, ie: &InformationElement) -> Vec<Option<Event>> {
+    fn analyze_information_element(
+        &mut self,
+        ie: &InformationElement,
+        ctx: &ObservationContext,
+    ) -> Vec<Option<Event>> {
         // This method is private because incrementing packet_num is currently handled entirely by the other
         // methods that call this one. This could be changed with some careful refactoring, but
         // while this method is only used by other Harness methods, let's keep it private to help
         // ensure we always bump packet_num exactly once for each processed packet.
+        self.summary.observe(ie, ctx);
         let packet_str = format!(" (packet {})", self.packet_num);
         self.analyzers
             .iter_mut()
