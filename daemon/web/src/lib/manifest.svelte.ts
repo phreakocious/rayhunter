@@ -1,4 +1,9 @@
-import { get_report, type AnalysisReport } from './analysis.svelte';
+import {
+    get_report,
+    get_summary,
+    type AnalysisReport,
+    type CaptureSummary,
+} from './analysis.svelte';
 import { AnalysisStatus, type AnalysisManager } from './analysisManager.svelte';
 import { GpsMode } from './utils.svelte';
 
@@ -42,6 +47,7 @@ export class Manifest {
         for (const entry of this.entries) {
             entry.analysis_status = manager.status.get(entry.name);
             entry.analysis_report = manager.reports.get(entry.name);
+            entry.summary = manager.summaries.get(entry.name);
         }
 
         if (this.current_entry) {
@@ -50,6 +56,11 @@ export class Manifest {
             } catch (err) {
                 this.current_entry.analysis_report = `Err: failed to get analysis report: ${err}`;
             }
+
+            // A capture under 30s old legitimately 404s until the daemon has
+            // written a summary sidecar for it, so poll it on the same
+            // cadence as the report above rather than fetching it once.
+            this.current_entry.summary = await get_summary(this.current_entry.name);
 
             // the current entry should always be considered "finished", as its
             // analysis report is always available
@@ -66,6 +77,7 @@ export class ManifestEntry {
     public analysis_size_bytes = $state(0);
     public analysis_status: AnalysisStatus | undefined = $state(undefined);
     public analysis_report: AnalysisReport | string | undefined = $state(undefined);
+    public summary: CaptureSummary | string | undefined = $state(undefined);
     public stop_reason: string | undefined = $state(undefined);
     public upload_time: Date | undefined = $state(undefined);
     public gps_mode: GpsMode | undefined = $state(undefined);

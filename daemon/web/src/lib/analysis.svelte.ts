@@ -138,3 +138,85 @@ export async function get_report(name: string): Promise<AnalysisReport> {
     const report_json = parse_ndjson(await req('GET', `/api/analysis-report/${name}`));
     return parse_finished_report(report_json);
 }
+
+export type CellObservation = {
+    arfcn: number | null;
+    plmns: string[];
+    tac: number;
+    eci: number;
+    band: number | null;
+    info_value_tag: number;
+    first_seen: string;
+    last_seen: string;
+    sib1_count: number;
+};
+
+export type SmsOutcome = 'Ack' | { Error: { cause: number; text: string } };
+
+export type MoSms = {
+    timestamp: string;
+    smsc: string | null;
+    destination: string | null;
+    user_data_len: number | null;
+    rp_ref: number;
+    outcome: SmsOutcome | null;
+};
+
+export type CaptureSummary = {
+    messages: Record<string, number>;
+    uplink_messages: number;
+    downlink_messages: number;
+    unknown_direction_messages: number;
+    cells: CellObservation[];
+    mo_sms: MoSms[];
+    cell_observations_dropped: number;
+    mo_sms_dropped: number;
+};
+
+/**
+ * A 404 means no summary exists yet — a capture from before this feature, or a
+ * live one under 30s old. That is not an error, so it maps to undefined. A
+ * malformed body, or any other failure, returns a string, matching how
+ * analysis_report reports errors.
+ *
+ * Bypasses req(): req() collapses a non-2xx response into an Error carrying
+ * only the response body, discarding the status code, so a 404 with an empty
+ * body would be indistinguishable from any other failure. get_gps() in
+ * utils.svelte.ts has the same problem and the same fix — check
+ * response.status directly instead.
+ */
+export async function get_summary(name: string): Promise<CaptureSummary | string | undefined> {
+    try {
+        const response = await fetch(`/api/analysis-summary/${name}`);
+        if (response.status === 404) {
+            return undefined;
+        }
+        const body = await response.text();
+        if (response.status < 200 || response.status >= 300) {
+            throw new Error(body);
+        }
+        return JSON.parse(body) as CaptureSummary;
+    } catch (e) {
+        return `${e}`;
+    }
+}
+
+/**
+ * Joins each analyzer's declared inputs against the observed histogram.
+ *
+ * Driven by inputs(), not by the histogram, so an analyzer that declares an
+ * input the capture never contained shows 0 rather than vanishing. An analyzer
+ * with no declared inputs — or metadata from a pre-v3 report — gets no count at
+ * all, which is different from a zero.
+ */
+export function coverage_counts(
+    analyzers: AnalyzerMetadata[],
+    messages: Record<string, number>
+): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const a of analyzers) {
+        if (!a.inputs || a.inputs.length === 0) continue;
+        out[a.name] = a.inputs.reduce((sum, label) => sum + (messages[label] ?? 0), 0);
+    }
+    return out;
+}

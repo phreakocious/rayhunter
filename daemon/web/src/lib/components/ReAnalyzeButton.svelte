@@ -23,6 +23,7 @@
         // Update the entry directly for immediate UI feedback
         entry.analysis_status = AnalysisStatus.Queued;
         entry.analysis_report = undefined;
+        entry.summary = undefined;
         manager.set_queued_status(entry_name);
     }
 </script>

@@ -1,4 +1,9 @@
-import { get_report, type AnalysisReport } from './analysis.svelte';
+import {
+    get_report,
+    get_summary,
+    type AnalysisReport,
+    type CaptureSummary,
+} from './analysis.svelte';
 import { req } from './utils.svelte';
 
 export enum AnalysisStatus {
@@ -25,9 +30,11 @@ export type AnalysisResult = {
 export class AnalysisManager {
     public status: Map<string, AnalysisStatus> = $state(new Map());
     public reports: Map<string, AnalysisReport | string> = $state(new Map());
+    public summaries: Map<string, CaptureSummary | string | undefined> = $state(new Map());
     public set_queued_status(name: string) {
         this.status.set(name, AnalysisStatus.Queued);
         this.reports.delete(name);
+        this.summaries.delete(name);
     }
 
     public async update() {
@@ -57,6 +64,13 @@ export class AnalysisManager {
                 .catch((err) => {
                     this.reports.set(entry, `Failed to get analysis: ${err}`);
                 });
+
+            // fetch the capture summary alongside it; a stale summary beside
+            // a fresh report is worse than none
+            this.summaries.delete(entry);
+            get_summary(entry).then((summary) => {
+                this.summaries.set(entry, summary);
+            });
         }
     }
 }

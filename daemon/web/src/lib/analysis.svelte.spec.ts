@@ -1,6 +1,23 @@
-import { describe, it, expect } from 'vitest';
-import { AnalysisRowType, parse_finished_report } from './analysis.svelte';
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import {
+    AnalysisRowType,
+    parse_finished_report,
+    get_summary,
+    coverage_counts,
+    type AnalyzerMetadata,
+} from './analysis.svelte';
 import { type NewlineDeliminatedJson } from './ndjson';
+
+/**
+ * Stubs the global fetch for exactly one call. There's no fetch-mocking
+ * dependency in this project (no fetchMock/vitest-fetch-mock), so this
+ * builds directly on vitest's vi.stubGlobal and the platform Response type,
+ * mirroring how get_summary itself does a raw fetch() rather than going
+ * through req().
+ */
+function mock_fetch_once(body: string, status = 200) {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response(body, { status })));
+}
 
 const SAMPLE_V2_REPORT_NDJSON: NewlineDeliminatedJson = [
     {
@@ -62,5 +79,86 @@ describe('analysis report parsing', () => {
         } else {
             throw 'wrong row type';
         }
+    });
+});
+
+describe('get_summary', () => {
+    afterEach(() => {
+        vi.unstubAllGlobals();
+    });
+
+    it('maps 404 to undefined', async () => {
+        mock_fetch_once('', 404);
+        expect(await get_summary('nope')).toBeUndefined();
+    });
+
+    it('parses a summary body', async () => {
+        mock_fetch_once(
+            JSON.stringify({
+                messages: { SecurityModeCommand: 9 },
+                uplink_messages: 118,
+                downlink_messages: 334,
+                unknown_direction_messages: 0,
+                cells: [],
+                mo_sms: [],
+                cell_observations_dropped: 0,
+                mo_sms_dropped: 0,
+            })
+        );
+        const s = await get_summary('1786539497');
+        if (typeof s !== 'object' || s === undefined) {
+            throw new Error(`expected a parsed CaptureSummary, got ${JSON.stringify(s)}`);
+        }
+        expect(s.messages['SecurityModeCommand']).toBe(9);
+        expect(s.uplink_messages).toBe(118);
+    });
+
+    it('surfaces a malformed body as a string, not a throw', async () => {
+        mock_fetch_once('not json');
+        await expect(get_summary('x')).resolves.toEqual(expect.any(String));
+    });
+});
+
+describe('coverage join', () => {
+    it('renders a declared input with no observations as zero', () => {
+        const analyzers: AnalyzerMetadata[] = [
+            {
+                name: 'Timing Advance Collapse',
+                description: '',
+                version: 1,
+                inputs: ['LtePhyTiming'],
+            },
+        ];
+        const counts = coverage_counts(analyzers, { SecurityModeCommand: 9 });
+        expect(counts['Timing Advance Collapse']).toBe(0);
+    });
+
+    it('omits a count for an analyzer that declares no inputs', () => {
+        const analyzers: AnalyzerMetadata[] = [
+            { name: 'Diagnostic', description: '', version: 1, inputs: [] },
+        ];
+        const counts = coverage_counts(analyzers, { SecurityModeCommand: 9 });
+        expect(counts['Diagnostic']).toBeUndefined();
+    });
+
+    it('omits counts entirely for v2 metadata with no inputs field', () => {
+        const analyzers: AnalyzerMetadata[] = [
+            { name: 'Null Cipher', description: '', version: 1 },
+        ];
+        const counts = coverage_counts(analyzers, { SecurityModeCommand: 9 });
+        expect(counts['Null Cipher']).toBeUndefined();
+    });
+
+    it('sums multiple declared inputs', () => {
+        const analyzers: AnalyzerMetadata[] = [
+            {
+                name: 'Null Cipher',
+                description: '',
+                version: 1,
+                inputs: ['SecurityModeCommand', 'Other RRC'],
+            },
+        ];
+        const counts = coverage_counts(analyzers, { SecurityModeCommand: 9, 'Other RRC': 4 });
+        expect(counts['Null Cipher']).toBe(13);
     });
 });
