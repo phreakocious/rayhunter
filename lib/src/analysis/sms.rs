@@ -9,9 +9,8 @@
 //! user-data octet declares a 112-byte header inside an 81-byte field. Nothing
 //! in this module may panic on any input.
 
-use serde::Serialize;
-
-#[derive(Serialize, Debug, Clone)]
+/// Not `Serialize`: what reaches a report is `summary::MoSms`, built from this.
+#[derive(Debug)]
 pub struct SmsAttempt {
     pub smsc: Option<String>,
     pub destination: Option<String>,
@@ -19,7 +18,7 @@ pub struct SmsAttempt {
     pub rp_ref: u8,
 }
 
-#[derive(Serialize, Debug, Clone, Copy)]
+#[derive(Debug)]
 pub enum SmsReply {
     Ack { rp_ref: u8 },
     Error { rp_ref: u8, cause: u8 },
@@ -155,21 +154,26 @@ pub fn rp_cause_text(cause: u8) -> &'static str {
 mod tests {
     use super::*;
 
-    /// The real uplink SMS from 1786539497, frame 189.
-    const MO: &str = "19016a00020007912160130300f45e41010b917102565140f40004517000004d1502000010000001000000000000\
-8e2a5f1ca68ddbe0e1354c10890330238213000000000473921994584d01014e0200012f10a0000005591010ffffffff890000100014\
-083a65461081318808";
+    /// The real uplink SMS from 1786539497, frame 189. Byte literals rather
+    /// than a hex string so this crate needs no `hex` dev-dependency; the same
+    /// bytes appear as `summary::tests::MO_1`.
+    const MO: &[u8] = &[
+        0x19, 0x01, 0x6a, 0x00, 0x02, 0x00, 0x07, 0x91, 0x21, 0x60, 0x13, 0x03, 0x00, 0xf4, 0x5e,
+        0x41, 0x01, 0x0b, 0x91, 0x71, 0x02, 0x56, 0x51, 0x40, 0xf4, 0x00, 0x04, 0x51, 0x70, 0x00,
+        0x00, 0x4d, 0x15, 0x02, 0x00, 0x00, 0x10, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x8e, 0x2a, 0x5f, 0x1c, 0xa6, 0x8d, 0xdb, 0xe0, 0xe1, 0x35, 0x4c, 0x10, 0x89, 0x03,
+        0x30, 0x23, 0x82, 0x13, 0x00, 0x00, 0x00, 0x00, 0x04, 0x73, 0x92, 0x19, 0x94, 0x58, 0x4d,
+        0x01, 0x01, 0x4e, 0x02, 0x00, 0x01, 0x2f, 0x10, 0xa0, 0x00, 0x00, 0x05, 0x59, 0x10, 0x10,
+        0xff, 0xff, 0xff, 0xff, 0x89, 0x00, 0x00, 0x10, 0x00, 0x14, 0x08, 0x3a, 0x65, 0x46, 0x10,
+        0x81, 0x31, 0x88, 0x08,
+    ];
 
     /// The RP-ERROR reply, frame 196.
-    const REPLY_ERR: &str = "99010405020132";
-
-    fn mo_bytes() -> Vec<u8> {
-        hex::decode(MO).unwrap()
-    }
+    const REPLY_ERR: &[u8] = &[0x99, 0x01, 0x04, 0x05, 0x02, 0x01, 0x32];
 
     #[test]
     fn parses_real_mo_sms() {
-        let a = parse_mo(&mo_bytes()).unwrap();
+        let a = parse_mo(MO).unwrap();
         assert_eq!(a.smsc.as_deref(), Some("+12063130004"));
         assert_eq!(a.destination.as_deref(), Some("+17206515044"));
         assert_eq!(a.user_data_len, Some(81));
@@ -178,8 +182,7 @@ mod tests {
 
     #[test]
     fn parses_rp_error_reply() {
-        let bytes = hex::decode(REPLY_ERR).unwrap();
-        match parse_reply(&bytes).unwrap() {
+        match parse_reply(REPLY_ERR).unwrap() {
             SmsReply::Error { rp_ref, cause } => {
                 assert_eq!(rp_ref, 2);
                 assert_eq!(cause, 50);
@@ -199,35 +202,57 @@ mod tests {
         // This message sets TP-UDHI with a first user-data octet of 0x70,
         // declaring a 112-byte header inside an 81-byte field. The parser must
         // not care, because it stops at TP-UDL.
-        let a = parse_mo(&mo_bytes()).unwrap();
+        let a = parse_mo(MO).unwrap();
         assert_eq!(a.user_data_len, Some(81));
     }
 
     #[test]
     fn truncation_never_panics() {
-        let bytes = mo_bytes();
-        for n in 0..bytes.len() {
-            let _ = parse_mo(&bytes[..n]);
-            let _ = parse_reply(&bytes[..n]);
+        for n in 0..MO.len() {
+            let _ = parse_mo(&MO[..n]);
+            let _ = parse_reply(&MO[..n]);
         }
     }
 
+    /// `MO_1` with the CP-user-data length forged past the end of the buffer.
+    const FORGED_CP_LEN: &[u8] = &[
+        0x19, 0x01, 0xff, 0x00, 0x02, 0x00, 0x07, 0x91, 0x21, 0x60, 0x13, 0x03, 0x00, 0xf4, 0x5e,
+        0x41, 0x01,
+    ];
+
+    /// RP-DA length 0xFF with 3 bytes left.
+    const FORGED_RP_DA_LEN: &[u8] = &[
+        0x19, 0x01, 0x6a, 0x00, 0x02, 0x00, 0xff, 0x91, 0x21, 0x60, 0x13, 0x03, 0x00, 0xf4, 0x5e,
+        0x41, 0x01,
+    ];
+
     #[test]
     fn forged_lengths_never_panic() {
-        let cases: &[&str] = &[
-            "1901ff00020007912160130300f45e4101", // CP length past the buffer
-            "19016a000200ff912160130300f45e4101", // RP-DA length 0xFF, 3 bytes left
-            "19016a00020007912160130300f4ff4101", // RP-UD length past the CP body
-            "19016a00020007912160130300f45e41010b91710256514000ff", // TP-DA 255 digits
-            "19016a00020007912160130300f45e41010b917102565140f40004ff", // TP-UDL past end
+        let cases: &[&[u8]] = &[
+            FORGED_CP_LEN,
+            FORGED_RP_DA_LEN,
+            // RP-UD length past the CP body.
+            &[
+                0x19, 0x01, 0x6a, 0x00, 0x02, 0x00, 0x07, 0x91, 0x21, 0x60, 0x13, 0x03, 0x00, 0xf4,
+                0xff, 0x41, 0x01,
+            ],
+            // TP-DA claims 255 digits.
+            &[
+                0x19, 0x01, 0x6a, 0x00, 0x02, 0x00, 0x07, 0x91, 0x21, 0x60, 0x13, 0x03, 0x00, 0xf4,
+                0x5e, 0x41, 0x01, 0x0b, 0x91, 0x71, 0x02, 0x56, 0x51, 0x40, 0x00, 0xff,
+            ],
+            // TP-UDL past the end.
+            &[
+                0x19, 0x01, 0x6a, 0x00, 0x02, 0x00, 0x07, 0x91, 0x21, 0x60, 0x13, 0x03, 0x00, 0xf4,
+                0x5e, 0x41, 0x01, 0x0b, 0x91, 0x71, 0x02, 0x56, 0x51, 0x40, 0xf4, 0x00, 0x04, 0xff,
+            ],
         ];
-        for hexs in cases {
-            let bytes = hex::decode(hexs).unwrap();
+        for bytes in cases {
             // The assertion here is the absence of a panic — reaching the next
             // line at all is the pass condition. Do not "strengthen" this into
             // `assert!(x.is_none() || x.is_some())`, which is a tautology.
-            let _ = parse_mo(&bytes);
-            let _ = parse_reply(&bytes);
+            let _ = parse_mo(bytes);
+            let _ = parse_reply(bytes);
         }
     }
 
@@ -235,12 +260,8 @@ mod tests {
     fn forged_lengths_that_cannot_succeed_return_none() {
         // Where the correct answer is knowable, assert it rather than only
         // asserting no panic.
-        for hexs in [
-            "1901ff00020007912160130300f45e4101", // CP length past the buffer
-            "19016a000200ff912160130300f45e4101", // RP-DA length 0xFF, 3 bytes left
-        ] {
-            let bytes = hex::decode(hexs).unwrap();
-            assert!(parse_mo(&bytes).is_none(), "{hexs} should not parse");
+        for bytes in [FORGED_CP_LEN, FORGED_RP_DA_LEN] {
+            assert!(parse_mo(bytes).is_none(), "{bytes:02x?} should not parse");
         }
     }
 
@@ -250,7 +271,7 @@ mod tests {
         // flake. The workspace has no fuzz target and no proptest; the
         // test_fuzz_crash_* cases in diag/diaglog/mod.rs are the precedent —
         // findings land as plain regression tests.
-        let base = mo_bytes();
+        let base = MO.to_vec();
         let mut state: u32 = 0x1234_5678;
         let mut next = || {
             state ^= state << 13;
