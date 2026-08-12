@@ -1,11 +1,10 @@
 <script lang="ts">
     import type { Config } from '$lib/utils.svelte';
 
-    let { config }: { config: Config | null } = $props();
+    let { config, onconfigure }: { config: Config | null; onconfigure: () => void } = $props();
 
-    // Mirrors auth::credentials in daemon/src/auth.rs: auth is on only when
-    // both fields are set and non-empty. auth_password is redacted by the API,
-    // so auth_username is the only half observable from the browser.
+    // GET /api/config reports auth_username only when auth is actually being
+    // enforced (see get_config), so an empty one means no password prompt.
     const unauthenticated = $derived(
         config !== null && (config.auth_username === null || config.auth_username === '')
     );
@@ -40,9 +39,17 @@
             trail.
         </p>
         <p>
-            Set <code class="font-mono bg-red-200 px-1 rounded">auth_username</code> and
-            <code class="font-mono bg-red-200 px-1 rounded">auth_password</code> in your configuration
-            to require a password.
+            Set a username and password under <strong>Web UI Access</strong> in the configuration to require
+            a password.
         </p>
+        <div>
+            <button
+                type="button"
+                onclick={onconfigure}
+                class="bg-red-700 hover:bg-red-800 text-white font-bold py-2 px-4 rounded-md"
+            >
+                Set a password
+            </button>
+        </div>
     </div>
 {/if}

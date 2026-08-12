@@ -160,7 +160,58 @@
                     save_config();
                 }}
             >
-                <div>
+                <div class="space-y-3">
+                    <h3 class="text-lg font-semibold text-gray-800">Web UI Access</h3>
+                    <p class="text-xs text-gray-500">
+                        {#if config.auth_username}
+                            The web UI asks for this username and password. Clear the username to
+                            turn the password prompt off.
+                        {:else}
+                            The web UI is open to anyone on this network. Set both fields to require
+                            a password.
+                        {/if}
+                    </p>
+
+                    <div>
+                        <label
+                            for="auth_username"
+                            class="block text-sm font-medium text-gray-700 mb-1"
+                        >
+                            Username
+                        </label>
+                        <input
+                            id="auth_username"
+                            type="text"
+                            autocomplete="username"
+                            bind:value={config.auth_username}
+                            class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-hidden focus:ring-2 focus:ring-rayhunter-blue"
+                        />
+                    </div>
+
+                    <div>
+                        <label
+                            for="auth_password"
+                            class="block text-sm font-medium text-gray-700 mb-1"
+                        >
+                            Password
+                        </label>
+                        <input
+                            id="auth_password"
+                            type="password"
+                            autocomplete="new-password"
+                            placeholder={config.auth_username ? 'unchanged' : ''}
+                            bind:value={config.auth_password}
+                            class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-hidden focus:ring-2 focus:ring-rayhunter-blue"
+                        />
+                        <p class="text-xs text-gray-500 mt-1">
+                            Never sent back to the browser. Leave blank to keep the current one.
+                            This is plain HTTP, so the password stops casual snooping on the
+                            network, not someone capturing traffic.
+                        </p>
+                    </div>
+                </div>
+
+                <div class="border-t border-gray-200 pt-4 mt-6">
                     <label for="ui_level" class="block text-sm font-medium text-gray-700 mb-1">
                         Device UI Level
                     </label>

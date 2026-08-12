@@ -265,7 +265,7 @@
         </div>
     {/if}
     <ActionErrors />
-    <AuthWarning {config} />
+    <AuthWarning {config} onconfigure={() => (config_shown = true)} />
     <ClockDriftAlert />
     <UpdateNotice status={update_status} />
     {#if loaded}

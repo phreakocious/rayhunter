@@ -291,6 +291,45 @@ async fn auth_set_accepts_correct_credentials_and_redacts_password() {
     daemon.guard.shutdown(SHUTDOWN_TIMEOUT).unwrap();
 }
 
+/// A username with no password enforces nothing. The API must not report it as
+/// enabled auth, and must not accept a POST that would create that state.
+#[tokio::test(flavor = "current_thread")]
+async fn half_configured_auth_is_reported_and_rejected() {
+    let tmp = TempDir::new().unwrap();
+    let mut daemon = spawn_daemon(&tmp, "auth_username = \"orca\"\n");
+    let client = test_client();
+
+    let raw = client
+        .get(format!("{}/api/config", daemon.base))
+        .send()
+        .await
+        .expect("config request failed")
+        .text()
+        .await
+        .expect("could not read config body");
+    let mut body: serde_json::Value = serde_json::from_str(&raw).expect("config body was not JSON");
+    assert!(
+        body["auth_username"].is_null(),
+        "half-configured auth must not report a username, or the UI hides the warning: {raw}",
+    );
+
+    body["auth_username"] = serde_json::json!("orca");
+    let resp = client
+        .post(format!("{}/api/config", daemon.base))
+        .header("Content-Type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .expect("config POST failed");
+    assert_eq!(
+        resp.status(),
+        400,
+        "a username with no password must be rejected, not silently ignored",
+    );
+
+    daemon.guard.shutdown(SHUTDOWN_TIMEOUT).unwrap();
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn auth_protects_static_files_too() {
     let tmp = TempDir::new().unwrap();

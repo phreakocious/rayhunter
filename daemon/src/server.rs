@@ -27,6 +27,7 @@ use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::analysis::{AnalysisCtrlMessage, AnalysisStatus};
+use crate::auth;
 use crate::config::{Config, GpsMode};
 use crate::diag::DiagDeviceCtrlMessage;
 use crate::display::DisplayState;
@@ -151,6 +152,12 @@ pub async fn get_config(
     let mut config = state.config.clone();
     config.wifi_password = None;
     config.auth_password = None;
+    // Report *effective* auth. A half-configured pair enforces nothing, and
+    // auth_username is the only half the browser can see, so reporting it would
+    // give the UI a false all-clear.
+    if auth::credentials(&state.config).is_none() {
+        config.auth_username = None;
+    }
     Ok(Json(config))
 }
 
@@ -188,6 +195,21 @@ pub async fn set_config(
     // that from silently disabling auth.
     if config_to_write.auth_password.is_none() {
         config_to_write.auth_password = state.config.auth_password.clone();
+    }
+
+    // Auth needs both halves (see auth::credentials). Clearing the username is
+    // how you turn auth off, so drop the password with it; a username with no
+    // password enforces nothing, so reject it rather than leaving the UI open
+    // while the browser believes auth is on.
+    let non_empty = |s: &Option<String>| s.as_deref().is_some_and(|s| !s.is_empty());
+    if !non_empty(&config_to_write.auth_username) {
+        config_to_write.auth_username = None;
+        config_to_write.auth_password = None;
+    } else if !non_empty(&config_to_write.auth_password) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "a web UI username needs a password too, or auth stays disabled".to_string(),
+        ));
     }
 
     let config_str = toml::to_string_pretty(&config_to_write).map_err(|err| {
