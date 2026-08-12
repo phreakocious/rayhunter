@@ -55,7 +55,7 @@ impl Default for AnalyzerConfig {
     }
 }
 
-pub const REPORT_VERSION: u32 = 2;
+pub const REPORT_VERSION: u32 = 3;
 
 /// The severity level of an event.
 ///
@@ -149,6 +149,16 @@ pub trait Analyzer {
     /// increase in value, and do so whenever substantial changes are made to
     /// the Analyzer's heuristic.
     fn get_version(&self) -> u32;
+
+    /// Message kinds this analyzer inspects, as labels from
+    /// [`crate::analysis::summary`].
+    ///
+    /// Defaulted so out-of-tree analyzers keep compiling. An analyzer that
+    /// returns `&[]` renders with no coverage count rather than a misleading
+    /// zero.
+    fn inputs(&self) -> &'static [&'static str] {
+        &[]
+    }
 }
 
 /// Specific information on a given analyzer
@@ -161,6 +171,9 @@ pub struct AnalyzerMetadata {
     pub description: String,
     /// The deployed version of the analyzer code
     pub version: u32,
+    /// Copied from `Analyzer::inputs`. Absent in reports written before v3.
+    #[serde(default)]
+    pub inputs: Vec<String>,
 }
 
 /// The metadata for an analyzed report
@@ -563,6 +576,7 @@ impl Harness {
                 name: analyzer.get_name().to_string(),
                 description: analyzer.get_description().to_string(),
                 version: analyzer.get_version(),
+                inputs: analyzer.inputs().iter().map(|s| s.to_string()).collect(),
             });
         }
 
@@ -627,5 +641,62 @@ mod tests {
             EventType::Informational
         );
         assert!(row.events[2].is_none());
+    }
+
+    #[test]
+    fn every_analyzer_declares_its_inputs() {
+        // Diagnostic and Test have no single input kind — they legitimately keep
+        // the default `&[]` and render without a coverage count. Every other
+        // analyzer must declare, or its row silently loses its count.
+        // Exact strings from each analyzer's get_name(). TestAnalyzer is
+        // `test_analyzer: false` in AnalyzerConfig::default() so it will not
+        // appear here, but the entry keeps the test correct if that changes.
+        const NO_INPUTS: &[&str] = &[
+            "Diagnostic detector for messages which might lead to IMSI exposure",
+            "Test Analyzer",
+        ];
+        let harness = Harness::new_with_config(&AnalyzerConfig::default());
+        for a in &harness.analyzers {
+            let name = a.get_name();
+            if NO_INPUTS.contains(&name.as_ref()) {
+                assert!(a.inputs().is_empty(), "{name} should declare no inputs");
+                continue;
+            }
+            assert!(!a.inputs().is_empty(), "{name} declares no inputs");
+        }
+    }
+
+    #[test]
+    fn declared_inputs_are_labels_the_summary_can_produce() {
+        use crate::analysis::summary::ALL_LABELS;
+        let harness = Harness::new_with_config(&AnalyzerConfig::default());
+        for a in &harness.analyzers {
+            for label in a.inputs() {
+                assert!(ALL_LABELS.contains(label), "{label} is not a summary label");
+            }
+        }
+    }
+
+    #[test]
+    fn metadata_round_trips_inputs() {
+        let harness = Harness::new_with_config(&AnalyzerConfig::default());
+        let json = serde_json::to_string(&harness.get_metadata()).unwrap();
+        let back: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let first = &back["analyzers"][0]["inputs"];
+        assert!(first.is_array() && !first.as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn v2_metadata_without_inputs_still_deserializes() {
+        let v2 = r#"{"analyzers":[{"name":"x","description":"y","version":1}],
+                 "rayhunter":{"rayhunter_version":"0.12.0","system_os":"linux","arch":"armv7l"},
+                 "report_version":2}"#;
+        let md: ReportMetadata = serde_json::from_str(v2).unwrap();
+        assert!(md.analyzers[0].inputs.is_empty());
+    }
+
+    #[test]
+    fn report_version_is_three() {
+        assert_eq!(REPORT_VERSION, 3);
     }
 }

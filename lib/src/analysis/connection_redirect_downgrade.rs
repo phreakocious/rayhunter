@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use super::analyzer::{Analyzer, Event, EventType};
 use super::information_element::{InformationElement, LteInformationElement};
+use super::summary::RRC_CONNECTION_RELEASE;
 use telcom_parser::lte_rrc::{
     DL_DCCH_MessageType, DL_DCCH_MessageType_c1, RRCConnectionReleaseCriticalExtensions,
     RRCConnectionReleaseCriticalExtensions_c1, RedirectedCarrierInfo,
@@ -23,6 +24,10 @@ impl Analyzer for ConnectionRedirect2GDowngradeAnalyzer {
 
     fn get_version(&self) -> u32 {
         1
+    }
+
+    fn inputs(&self) -> &'static [&'static str] {
+        &[RRC_CONNECTION_RELEASE]
     }
 
     fn analyze_information_element(

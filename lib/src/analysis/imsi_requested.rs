@@ -5,6 +5,7 @@ use pycrate_rs::nas::emm::EMMMessage;
 
 use super::analyzer::{Analyzer, Event, EventType};
 use super::information_element::{InformationElement, LteInformationElement};
+use super::summary::{NAS_MESSAGE, SIB1};
 use log::{debug, error};
 
 use pycrate_rs::nas::generated::emm::emm_attach_reject::EMMCauseEMMCause as AttachRejectEMMCause;
@@ -184,6 +185,10 @@ impl Analyzer for ImsiRequestedAnalyzer {
 
     fn get_version(&self) -> u32 {
         4
+    }
+
+    fn inputs(&self) -> &'static [&'static str] {
+        &[NAS_MESSAGE, SIB1]
     }
 
     fn analyze_information_element(

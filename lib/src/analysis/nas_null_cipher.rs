@@ -6,6 +6,7 @@ use pycrate_rs::nas::generated::emm::emm_security_mode_command::NASSecAlgoCiphAl
 
 use super::analyzer::{Analyzer, Event, EventType};
 use super::information_element::{InformationElement, LteInformationElement};
+use super::summary::NAS_MESSAGE;
 
 pub struct NasNullCipherAnalyzer {}
 
@@ -22,6 +23,10 @@ impl Analyzer for NasNullCipherAnalyzer {
 
     fn get_version(&self) -> u32 {
         1
+    }
+
+    fn inputs(&self) -> &'static [&'static str] {
+        &[NAS_MESSAGE]
     }
 
     fn analyze_information_element(

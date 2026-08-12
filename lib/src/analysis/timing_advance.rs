@@ -22,6 +22,7 @@ use std::borrow::Cow;
 
 use super::analyzer::{Analyzer, Event, EventType};
 use super::information_element::{InformationElement, METRES_PER_TA_UNIT};
+use super::summary::PHY_TIMING;
 
 /// At or below this, the "cell" is within ~160 m.
 const NEAR_TA: u16 = 2;
@@ -80,6 +81,10 @@ impl Analyzer for TimingAdvanceAnalyzer {
 
     fn get_version(&self) -> u32 {
         1
+    }
+
+    fn inputs(&self) -> &'static [&'static str] {
+        &[PHY_TIMING]
     }
 
     fn analyze_information_element(

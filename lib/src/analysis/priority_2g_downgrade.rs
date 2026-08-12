@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use super::analyzer::{Analyzer, Event, EventType};
 use super::information_element::{InformationElement, LteInformationElement};
+use super::summary::{OTHER_RRC, SIB1};
 use log::debug;
 use telcom_parser::lte_rrc::{
     BCCH_DL_SCH_MessageType, BCCH_DL_SCH_MessageType_c1, CellReselectionPriority,
@@ -60,6 +61,10 @@ impl Analyzer for LteSib6And7DowngradeAnalyzer {
 
     fn get_version(&self) -> u32 {
         2
+    }
+
+    fn inputs(&self) -> &'static [&'static str] {
+        &[SIB1, OTHER_RRC]
     }
 
     fn analyze_information_element(

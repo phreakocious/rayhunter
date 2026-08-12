@@ -27,6 +27,20 @@ pub const NAS_MESSAGE: &str = "NAS";
 pub const PHY_TIMING: &str = "LtePhyTiming";
 pub const OTHER_RRC: &str = "Other RRC";
 
+/// Every label `classify` can emit. Used to catch drift between the analyzers'
+/// declared inputs and what the accumulator actually records.
+pub const ALL_LABELS: &[&str] = &[
+    SIB1,
+    PAGING,
+    SECURITY_MODE_COMMAND,
+    RRC_CONNECTION_REQUEST,
+    RRC_CONNECTION_RELEASE,
+    MEASUREMENT_REPORT,
+    NAS_MESSAGE,
+    PHY_TIMING,
+    OTHER_RRC,
+];
+
 /// The facts an [`InformationElement`] cannot carry on its own.
 ///
 /// `InformationElement::try_from` reads only the GSMTAP payload and type, so

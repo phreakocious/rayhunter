@@ -35,6 +35,8 @@ export type AnalyzerMetadata = {
     name: string;
     description: string;
     version: number;
+    /** Absent in reports written before report_version 3. */
+    inputs?: string[];
 };
 
 export type AnalysisRow = SkippedPacket | PacketAnalysis;
