@@ -57,12 +57,14 @@ pub fn parse(msg: Message) -> Result<Option<(Timestamp, GsmtapMessage)>, GsmtapP
         ..
     } = msg
     {
+        // NOTE: dropped frames are NOT counted here. `parse` is shared by the
+        // live analysis pass and by on-demand PCAP conversion, so counting here
+        // would re-count the same frame on every PCAP download. The analysis
+        // pass counts instead — see analyze_qmdl_message.
+        let _ = log_type;
         match log_to_gsmtap(body)? {
             Some(msg) => Ok(Some((timestamp, msg))),
-            None => {
-                record_dropped_log_type(log_type);
-                Ok(None)
-            }
+            None => Ok(None),
         }
     } else {
         Ok(None)

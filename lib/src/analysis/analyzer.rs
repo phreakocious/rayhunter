@@ -430,9 +430,21 @@ impl Harness {
                 return row;
             }
         };
+        // Captured before the message is moved into parse(), so a frame the
+        // sink cannot convert can still be attributed to its log code.
+        let log_type = match &qmdl_message {
+            Message::Log { log_type, .. } => Some(*log_type),
+            _ => None,
+        };
         let (timestamp, gsmtap_msg) = match gsmtap_parser::parse(qmdl_message) {
             Ok(Some(msg)) => msg,
-            Ok(None) => return row,
+            Ok(None) => {
+                // Recorded once per frame, on the analysis pass only.
+                if let Some(log_type) = log_type {
+                    gsmtap_parser::record_dropped_log_type(log_type);
+                }
+                return row;
+            }
             Err(err) => {
                 row.skipped_message_reason = Some(format!("{err:?}"));
                 return row;
