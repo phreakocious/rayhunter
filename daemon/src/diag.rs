@@ -18,6 +18,7 @@ use crate::gps::GpsRecord;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::{RwLock, oneshot};
 use tokio_stream::wrappers::LinesStream;
+use tokio_util::io::ReaderStream;
 use tokio_util::task::TaskTracker;
 
 #[cfg(feature = "apidocs")]
@@ -839,4 +840,39 @@ pub async fn get_analysis_report(
     let headers = [(CONTENT_TYPE, "application/x-ndjson")];
     let body = Body::from_stream(normalized_stream);
     Ok((headers, body).into_response())
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    get,
+    path = "/api/analysis-summary/{name}",
+    tag = "Recordings",
+    responses(
+        (status = StatusCode::OK, description = "Capture summary JSON", content_type = "application/json"),
+        (status = StatusCode::NOT_FOUND, description = "No entry named {name}, or it has no summary")
+    ),
+    params(
+        ("name" = String, Path, description = "QMDL file whose summary to fetch")
+    ),
+    summary = "Analysis summary",
+    description = "Download the capture summary sidecar for QMDL file {name}: message counts, cells observed, and other at-a-glance stats. 404 for a capture recorded before this feature, or never analyzed — not an error, the UI hides the section."
+))]
+pub async fn get_analysis_summary(
+    State(state): State<Arc<ServerState>>,
+    Path(name): Path<String>,
+) -> Result<Response, (StatusCode, String)> {
+    let store = state.qmdl_store_lock.read().await;
+    let Some((index, _)) = store.entry_for_name(&name) else {
+        return Err((StatusCode::NOT_FOUND, format!("no entry named {name}")));
+    };
+    match store.open_file(index, FileKind::Summary).await {
+        Ok(Some(file)) => Ok((
+            [(CONTENT_TYPE, "application/json")],
+            Body::from_stream(ReaderStream::new(file)),
+        )
+            .into_response()),
+        // A capture recorded before this feature, or never analyzed. Not an
+        // error — the UI hides the section.
+        Ok(None) => Err((StatusCode::NOT_FOUND, "no summary".to_string())),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, format!("{e:?}"))),
+    }
 }

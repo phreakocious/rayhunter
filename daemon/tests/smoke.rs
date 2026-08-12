@@ -1,9 +1,15 @@
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use async_zip::base::read::mem::ZipFileReader;
+use rayhunter::analysis::analyzer::AnalyzerConfig;
+use rayhunter_daemon::analysis::AnalysisWriter;
+use rayhunter_daemon::config::GpsMode;
+use rayhunter_daemon::qmdl_store::RecordingStore;
 use tempfile::TempDir;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -84,6 +90,25 @@ struct Daemon {
     base: String,
 }
 
+impl Daemon {
+    async fn get(&self, path: &str) -> reqwest::Response {
+        test_client()
+            .get(format!("{}{path}", self.base))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("GET {path} failed: {e}"))
+    }
+
+    async fn get_bytes(&self, path: &str) -> Vec<u8> {
+        self.get(path)
+            .await
+            .bytes()
+            .await
+            .expect("could not read response body")
+            .to_vec()
+    }
+}
+
 /// Spawns a daemon in debug mode against a fresh store, with `extra_config`
 /// appended to the generated config.toml.
 fn spawn_daemon(tmp: &TempDir, extra_config: &str) -> Daemon {
@@ -91,8 +116,14 @@ fn spawn_daemon(tmp: &TempDir, extra_config: &str) -> Daemon {
     let qmdl_dir = tmp.path().join("qmdl");
     std::fs::create_dir_all(&qmdl_dir).unwrap();
     // The daemon refuses to create a store in debug_mode, so seed an empty
-    // manifest. See init_qmdl_store in daemon/src/main.rs.
-    std::fs::write(qmdl_dir.join("manifest.toml"), "entries = []\n").unwrap();
+    // manifest unless the caller already populated one (see
+    // seed_closed_entry): the daemon loads the manifest once at startup and
+    // never hot-reloads it, so pre-existing recordings must already be on
+    // disk before it's spawned. See init_qmdl_store in daemon/src/main.rs.
+    let manifest_path = qmdl_dir.join("manifest.toml");
+    if !manifest_path.exists() {
+        std::fs::write(&manifest_path, "entries = []\n").unwrap();
+    }
 
     let config_path = tmp.path().join("config.toml");
     std::fs::write(
@@ -340,5 +371,135 @@ async fn auth_protects_static_files_too() {
         .await
         .expect("static request failed");
     assert_eq!(resp.status(), 401, "static files must be behind auth too");
+    daemon.guard.shutdown(SHUTDOWN_TIMEOUT).unwrap();
+}
+
+/// Bytes big enough that `/api/zip` won't reject the entry as empty. Nothing
+/// reads this as real QMDL framing in these tests: the plaintext case never
+/// asks for `/api/zip`, and the encrypted case ships the ciphertext through
+/// verbatim (see `get_zip` in daemon/src/server.rs).
+const SEED_QMDL_SIZE_BYTES: usize = 16;
+
+/// Seeds a closed recording entry directly in the store directory, with a
+/// real summary sidecar produced by `AnalysisWriter` (matching what a
+/// completed capture looks like once analysis has run).
+///
+/// This can't go through the HTTP API: `start_recording`/`stop_recording`
+/// return 403 in debug_mode (see daemon/src/diag.rs), which is the mode
+/// `spawn_daemon` always uses. And the running daemon loads its manifest once
+/// at startup with no hot-reload, so the entry must exist on disk *before*
+/// the daemon in question is spawned. Returns the entry's name.
+async fn seed_closed_entry(qmdl_dir: &Path) -> String {
+    let mut store = RecordingStore::create(qmdl_dir)
+        .await
+        .expect("create store");
+    let (_qmdl_file, analysis_file) = store
+        .new_entry(GpsMode::Disabled)
+        .await
+        .expect("create entry");
+    let name = store.manifest.entries[0].name.clone();
+
+    AnalysisWriter::new(
+        analysis_file,
+        store.summary_path(0),
+        &AnalyzerConfig::default(),
+    )
+    .await
+    .expect("create analysis writer")
+    .close()
+    .await
+    .expect("write summary sidecar");
+
+    store
+        .update_current_entry_qmdl_size(SEED_QMDL_SIZE_BYTES)
+        .await
+        .expect("set qmdl size");
+    store.close_current_entry().await.expect("close entry");
+    name
+}
+
+/// Encrypts an already-seeded, closed entry to a freshly generated age
+/// recipient, mirroring `RecordingStore::encrypt_entry`'s own unit tests in
+/// daemon/src/qmdl_store.rs. Must run before the daemon that will serve
+/// `name` is spawned, for the same reason as `seed_closed_entry`.
+async fn encrypt_entry(qmdl_dir: &Path, name: &str) {
+    let mut store = RecordingStore::load(qmdl_dir).await.expect("load store");
+    let identity = age::x25519::Identity::generate();
+    store
+        .encrypt_entry(name, &identity.to_public().to_string())
+        .await
+        .expect("encrypt entry");
+}
+
+/// Whether a ZIP archive (as raw bytes) contains a member named `filename`.
+async fn zip_contains(zip_bytes: &[u8], filename: &str) -> bool {
+    let reader = ZipFileReader::new(zip_bytes.to_vec())
+        .await
+        .expect("read zip");
+    reader
+        .file()
+        .entries()
+        .iter()
+        .any(|entry| entry.filename().as_str().unwrap() == filename)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn analysis_summary_404_for_unknown_name() {
+    let tmp = TempDir::new().unwrap();
+    let mut daemon = spawn_daemon(&tmp, "");
+
+    let resp = daemon.get("/api/analysis-summary/does-not-exist").await;
+    assert_eq!(resp.status(), 404);
+
+    daemon.guard.shutdown(SHUTDOWN_TIMEOUT).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn analysis_summary_returns_json_for_a_recording() {
+    let tmp = TempDir::new().unwrap();
+    let qmdl_dir = tmp.path().join("qmdl");
+    std::fs::create_dir_all(&qmdl_dir).unwrap();
+    let name = seed_closed_entry(&qmdl_dir).await;
+    let mut daemon = spawn_daemon(&tmp, "");
+
+    let resp = daemon.get(&format!("/api/analysis-summary/{name}")).await;
+    assert_eq!(resp.status(), 200);
+    let raw = resp.text().await.expect("could not read summary body");
+    let v: serde_json::Value = serde_json::from_str(&raw).expect("summary body was not JSON");
+    assert!(v["messages"].is_object());
+    assert!(v["cells"].is_array());
+    assert!(v["uplink_messages"].is_number());
+
+    daemon.guard.shutdown(SHUTDOWN_TIMEOUT).unwrap();
+}
+
+/// The regression this guards: `is_file_encrypted` must keep excluding
+/// `FileKind::Summary`, or an encrypted entry's summary would be looked up
+/// at a `.age` path that `encrypt_entry` never wrote — 404 where the UI
+/// expects 200, and silently missing from the ZIP.
+#[tokio::test(flavor = "current_thread")]
+async fn summary_survives_encryption_and_zip() {
+    let tmp = TempDir::new().unwrap();
+    let qmdl_dir = tmp.path().join("qmdl");
+    std::fs::create_dir_all(&qmdl_dir).unwrap();
+    let name = seed_closed_entry(&qmdl_dir).await;
+    encrypt_entry(&qmdl_dir, &name).await;
+    let mut daemon = spawn_daemon(&tmp, "");
+
+    assert_eq!(
+        daemon
+            .get(&format!("/api/analysis-summary/{name}"))
+            .await
+            .status(),
+        200,
+        "the summary sidecar is deliberately left unencrypted",
+    );
+
+    let zip = daemon.get_bytes(&format!("/api/zip/{name}")).await;
+    assert!(
+        zip_contains(&zip, &format!("{name}-summary.json")).await,
+        "an encrypted capture's ZIP must still carry its plaintext summary",
+    );
+
     daemon.guard.shutdown(SHUTDOWN_TIMEOUT).unwrap();
 }

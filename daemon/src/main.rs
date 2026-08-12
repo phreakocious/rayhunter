@@ -45,7 +45,7 @@ use axum::response::Redirect;
 use axum::routing::{get, post};
 use diag::{
     DiagDeviceCtrlMessage, delete_all_recordings, delete_recording, get_analysis_report,
-    start_recording, stop_recording,
+    get_analysis_summary, start_recording, stop_recording,
 };
 use log::{error, info, warn};
 use qmdl_store::RecordingStoreError;
@@ -75,6 +75,7 @@ fn get_router() -> AppRouter {
         .route("/api/delete-recording/{name}", post(delete_recording))
         .route("/api/delete-all-recordings", post(delete_all_recordings))
         .route("/api/analysis-report/{name}", get(get_analysis_report))
+        .route("/api/analysis-summary/{name}", get(get_analysis_summary))
         .route("/api/analysis", get(get_analysis_status))
         .route("/api/analysis/{name}", post(start_analysis))
         .route("/api/config", get(get_config))
