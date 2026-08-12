@@ -213,9 +213,15 @@ impl DiagTask {
         }
         self.stop_current_recording(qmdl_store).await;
         let qmdl_writer = Box::new(QmdlWriter::new(qmdl_gz_file));
-        let analysis_writer = AnalysisWriter::new(analysis_file, &self.analyzer_config)
-            .await
-            .map_err(RecordingStoreError::WriteFileError)?;
+        let summary_path = qmdl_store.summary_path(
+            qmdl_store
+                .current_entry
+                .expect("new_entry just set current_entry"),
+        );
+        let analysis_writer =
+            AnalysisWriter::new(analysis_file, summary_path, &self.analyzer_config)
+                .await
+                .map_err(RecordingStoreError::WriteFileError)?;
         self.state = DiagState::Recording {
             qmdl_writer,
             analysis_writer: Box::new(analysis_writer),

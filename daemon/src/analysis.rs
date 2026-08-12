@@ -1,5 +1,7 @@
 use std::cmp;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::{
@@ -20,9 +22,16 @@ use tokio_util::task::TaskTracker;
 use crate::qmdl_store::{FileKind, RecordingStore};
 use crate::server::ServerState;
 
+/// How often the summary sidecar is rewritten while recording.
+const SUMMARY_INTERVAL: Duration = Duration::from_secs(30);
+
 pub struct AnalysisWriter {
     writer: BufWriter<File>,
     harness: Harness,
+    summary_path: PathBuf,
+    // Monotonic, not wall-clock: these devices have no RTC and the clock
+    // offset can be corrected mid-recording.
+    last_summary: Instant,
 }
 
 // We write our analysis results to a file immediately to minimize the amount of
@@ -32,15 +41,23 @@ pub struct AnalysisWriter {
 // lets us simply append new rows to the end without parsing the entire JSON
 // object beforehand.
 impl AnalysisWriter {
-    pub async fn new(file: File, analyzer_config: &AnalyzerConfig) -> Result<Self, std::io::Error> {
+    pub async fn new(
+        file: File,
+        summary_path: PathBuf,
+        analyzer_config: &AnalyzerConfig,
+    ) -> Result<Self, std::io::Error> {
         let harness = Harness::new_with_config(analyzer_config);
 
         let mut result = Self {
             writer: BufWriter::new(file),
             harness,
+            summary_path,
+            last_summary: Instant::now(),
         };
         let metadata = result.harness.get_metadata();
         result.write(&metadata).await?;
+        // So the UI has something to show before the first interval elapses.
+        result.write_summary().await;
         Ok(result)
     }
 
@@ -58,6 +75,7 @@ impl AnalysisWriter {
             }
             max_type = cmp::max(max_type, row.get_max_event_type());
         }
+        self.maybe_write_summary().await;
         Ok(max_type)
     }
 
@@ -69,6 +87,7 @@ impl AnalysisWriter {
         if !row.is_empty() {
             self.write(&row).await?;
         }
+        self.maybe_write_summary().await;
         Ok(row.get_max_event_type())
     }
 
@@ -80,9 +99,49 @@ impl AnalysisWriter {
         Ok(())
     }
 
+    /// Rewrites the summary sidecar. Failure is logged, never propagated — the
+    /// QMDL is the evidence, and a recording must not abort because a
+    /// convenience file could not be written.
+    //
+    // Takes `&mut self`, not `&self`: `Harness` holds `Box<dyn Analyzer +
+    // Send>`, which is `Send` but not `Sync`. An async fn's `&self` reference
+    // is captured in its generated future for the function's entire
+    // duration, so holding it across an `.await` here would require
+    // `AnalysisWriter: Sync` and make the future unspawnable. `&mut self`
+    // only requires `Send`, which `AnalysisWriter` already satisfies.
+    async fn write_summary(&mut self) {
+        let summary_path = self.summary_path.clone();
+        let tmp = summary_path.with_extension("json.tmp");
+        let body = match serde_json::to_vec(self.harness.summary()) {
+            Ok(b) => b,
+            Err(e) => {
+                error!("serializing capture summary: {e}");
+                return;
+            }
+        };
+        // .tmp then rename, so a dead battery mid-write leaves the previous
+        // good summary rather than a truncated file the UI cannot parse.
+        if let Err(e) = tokio::fs::write(&tmp, &body).await {
+            error!("writing capture summary: {e}");
+            return;
+        }
+        if let Err(e) = tokio::fs::rename(&tmp, &summary_path).await {
+            error!("renaming capture summary: {e}");
+        }
+    }
+
+    async fn maybe_write_summary(&mut self) {
+        if self.last_summary.elapsed() >= SUMMARY_INTERVAL {
+            self.last_summary = Instant::now();
+            self.write_summary().await;
+        }
+    }
+
     // Flushes any pending I/O to disk before dropping the writer
     pub async fn close(mut self) -> Result<(), std::io::Error> {
-        self.writer.flush().await?;
+        self.write_summary().await;
+        let mut writer = self.writer;
+        writer.flush().await?;
         Ok(())
     }
 }
@@ -145,7 +204,7 @@ async fn perform_analysis(
     analyzer_config: &AnalyzerConfig,
 ) -> Result<(), String> {
     info!("Opening QMDL and analysis file for {name}...");
-    let (analysis_file, mut qmdl_reader) = {
+    let (analysis_file, summary_path, mut qmdl_reader) = {
         let mut qmdl_store = qmdl_store_lock.write().await;
         let (entry_index, _) = qmdl_store
             .entry_for_name(name)
@@ -171,11 +230,12 @@ async fn perform_analysis(
         let qmdl_reader = QmdlMessageReader::new(qmdl_file)
             .await
             .map_err(|e| format!("{e:?}"))?;
+        let summary_path = qmdl_store.summary_path(entry_index);
 
-        (analysis_file, qmdl_reader)
+        (analysis_file, summary_path, qmdl_reader)
     };
 
-    let mut analysis_writer = AnalysisWriter::new(analysis_file, analyzer_config)
+    let mut analysis_writer = AnalysisWriter::new(analysis_file, summary_path, analyzer_config)
         .await
         .map_err(|e| format!("{e:?}"))?;
 
@@ -307,4 +367,45 @@ pub async fn start_analysis(
             })?;
     }
     Ok((StatusCode::ACCEPTED, Json(analysis_status.clone())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn writes_summary_on_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let summary_path = dir.path().join("test-summary.json");
+        let analysis = File::create(dir.path().join("test.ndjson")).await.unwrap();
+        let writer =
+            AnalysisWriter::new(analysis, summary_path.clone(), &AnalyzerConfig::default())
+                .await
+                .unwrap();
+        writer.close().await.unwrap();
+
+        let body = std::fs::read_to_string(&summary_path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["uplink_messages"], 0);
+        assert!(v["cells"].is_array());
+    }
+
+    #[tokio::test]
+    async fn summary_write_leaves_no_tmp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let summary_path = dir.path().join("test-summary.json");
+        let analysis = File::create(dir.path().join("test.ndjson")).await.unwrap();
+        AnalysisWriter::new(analysis, summary_path.clone(), &AnalyzerConfig::default())
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
 }
