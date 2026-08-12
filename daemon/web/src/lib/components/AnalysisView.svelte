@@ -1,10 +1,16 @@
 <script lang="ts">
-    import { type ReportMetadata } from '$lib/analysis.svelte';
+    import {
+        type ReportMetadata,
+        type CaptureSummary,
+        coverage_counts,
+    } from '$lib/analysis.svelte';
     import type { ManifestEntry } from '$lib/manifest.svelte';
     import { gps_mode_label } from '$lib/utils.svelte';
     import { AnalysisManager } from '$lib/analysisManager.svelte';
     import AnalysisTable from './AnalysisTable.svelte';
     import ReAnalyzeButton from './ReAnalyzeButton.svelte';
+    import CellsTable from './CellsTable.svelte';
+    import DeviceActivity from './DeviceActivity.svelte';
     let {
         entry,
         manager,
@@ -29,6 +35,8 @@
     {:else}
         {@const metadata: ReportMetadata = entry.analysis_report.metadata}
         {@const numWarnings: number = entry.get_num_warnings() || 0}
+        {@const summary: CaptureSummary | undefined =
+            entry.summary && typeof entry.summary === 'object' ? entry.summary : undefined}
         <div class="flex flex-col gap-2">
             {#if !!numWarnings || !current}
                 <div class="flex flex-row justify-between items-center">
@@ -55,6 +63,10 @@
             {:else}
                 <p>No warnings to display!</p>
             {/if}
+            {#if summary}
+                <CellsTable cells={summary.cells} dropped={summary.cell_observations_dropped} />
+                <DeviceActivity sms={summary.mo_sms} dropped={summary.mo_sms_dropped} />
+            {/if}
             <div>
                 <p class="text-lg underline">Metadata</p>
                 {#if metadata !== undefined && metadata.rayhunter !== undefined}
@@ -76,11 +88,45 @@
                     {gps_mode_label(entry.gps_mode)}
                 </p>
             </div>
+            {#if summary}
+                <p class="text-sm text-gray-700">
+                    {summary.downlink_messages.toLocaleString()} downlink ·
+                    <span class:font-semibold={summary.uplink_messages === 0}>
+                        {summary.uplink_messages.toLocaleString()} uplink
+                    </span>
+                    {#if summary.unknown_direction_messages > 0}
+                        · {summary.unknown_direction_messages.toLocaleString()} unknown
+                    {/if}
+                </p>
+                <details class="text-sm">
+                    <summary class="cursor-pointer">Message types</summary>
+                    <ul class="ml-4">
+                        {#each Object.entries(summary.messages) as [label, count]}
+                            <li>{label}: {count.toLocaleString()}</li>
+                        {/each}
+                    </ul>
+                </details>
+            {/if}
             {#if metadata && metadata.analyzers}
+                {@const counts = summary
+                    ? coverage_counts(metadata.analyzers, summary.messages)
+                    : {}}
                 <div>
                     <p class="text-lg underline">Enabled Analyzers</p>
                     {#each metadata.analyzers as analyzer}
-                        <p><b>{analyzer.name}:</b> {analyzer.description}</p>
+                        <p>
+                            <b>{analyzer.name}</b>
+                            {#if counts[analyzer.name] !== undefined}
+                                {#if counts[analyzer.name] === 0}
+                                    <span class="text-amber-700 font-semibold">— 0 checked</span>
+                                {:else}
+                                    <span class="text-gray-600"
+                                        >— {counts[analyzer.name]} checked</span
+                                    >
+                                {/if}
+                            {/if}
+                            : {analyzer.description}
+                        </p>
                     {/each}
                 </div>
             {/if}
