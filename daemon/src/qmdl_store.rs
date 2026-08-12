@@ -69,11 +69,17 @@ pub enum FileKind {
     Qmdl,
     Analysis,
     Gps,
+    Summary,
 }
 
 impl FileKind {
     // List of all possible physical files on disk.
-    pub const ALL: &'static [FileKind] = &[FileKind::Qmdl, FileKind::Analysis, FileKind::Gps];
+    pub const ALL: &'static [FileKind] = &[
+        FileKind::Qmdl,
+        FileKind::Analysis,
+        FileKind::Gps,
+        FileKind::Summary,
+    ];
 
     pub fn get_filename(&self, entry_name: &str, qmdl_compressed: bool) -> String {
         match self {
@@ -81,6 +87,7 @@ impl FileKind {
             FileKind::Qmdl => format!("{}.qmdl", entry_name),
             FileKind::Analysis => format!("{}.ndjson", entry_name),
             FileKind::Gps => format!("{}-gps.ndjson", entry_name),
+            FileKind::Summary => format!("{}-summary.json", entry_name),
         }
     }
 
@@ -102,6 +109,7 @@ impl Display for FileKind {
             FileKind::Qmdl => write!(f, "QMDL"),
             FileKind::Analysis => write!(f, "analysis"),
             FileKind::Gps => write!(f, "GPS"),
+            FileKind::Summary => write!(f, "summary"),
         }
     }
 }
@@ -378,8 +386,12 @@ impl RecordingStore {
     /// (QMDL readers, PCAP conversion, re-analysis) must check this first.
     pub fn is_file_encrypted(&self, entry_index: usize, file_kind: FileKind) -> bool {
         let entry = &self.manifest.entries[entry_index];
-        // FileKind::Analysis is deliberately left plaintext by encrypt_entry.
-        entry.encrypted && !matches!(file_kind, FileKind::Analysis)
+        // Analysis and Summary are deliberately left plaintext by encrypt_entry.
+        // The UI renders both while a capture is still recording, and it has no
+        // decryption path. This is a real confidentiality trade: the summary
+        // carries cell identities, TACs and SMS destinations in the clear
+        // beside an encrypted QMDL. Documented in doc/configuration.md.
+        entry.encrypted && !matches!(file_kind, FileKind::Analysis | FileKind::Summary)
     }
 
     pub async fn open_file(
@@ -505,6 +517,15 @@ impl RecordingStore {
             .iter()
             .position(|entry| entry.name == name)?;
         Some((entry_index, &self.manifest.entries[entry_index]))
+    }
+
+    /// Path to an entry's summary sidecar.
+    ///
+    /// `AnalysisWriter` needs the pathname for its `.tmp`-then-rename write, and
+    /// it is constructed from an already-open `File` with no path attached.
+    pub fn summary_path(&self, entry_index: usize) -> PathBuf {
+        let entry = &self.manifest.entries[entry_index];
+        FileKind::Summary.get_filepath(&entry.name, &self.path, entry.compressed)
     }
 
     pub fn get_current_entry(&self) -> Option<(usize, &ManifestEntry)> {
@@ -1101,6 +1122,60 @@ mod tests {
     async fn test_shred_file_is_ok_when_absent() {
         let dir = make_temp_dir();
         shred_file(&dir.path().join("nope.qmdl")).await.unwrap();
+    }
+
+    #[test]
+    fn summary_filename() {
+        assert_eq!(
+            FileKind::Summary.get_filename("1786539497", false),
+            "1786539497-summary.json"
+        );
+    }
+
+    #[test]
+    fn summary_is_in_all_kinds() {
+        assert!(FileKind::ALL.contains(&FileKind::Summary));
+    }
+
+    /// Creates a store with one closed entry whose Qmdl and Gps files are
+    /// encrypted to a freshly generated recipient, modeled on
+    /// `test_encrypt_entry_encrypts_capture_and_gps_but_not_analysis` below.
+    /// The Summary sidecar is written directly, since nothing in this crate
+    /// produces one yet.
+    async fn test_store_with_encrypted_entry() -> (RecordingStore, TempDir) {
+        let dir = make_temp_dir();
+        let mut store = RecordingStore::create(dir.path()).await.unwrap();
+        store.new_entry(GpsMode::Disabled).await.unwrap();
+        let name = store.manifest.entries[0].name.clone();
+        let compressed = store.manifest.entries[0].compressed;
+        store.close_current_entry().await.unwrap();
+
+        let summary = FileKind::Summary.get_filepath(&name, dir.path(), compressed);
+        tokio::fs::write(&summary, b"{}").await.unwrap();
+
+        let identity = age::x25519::Identity::generate();
+        store
+            .encrypt_entry(&name, &identity.to_public().to_string())
+            .await
+            .unwrap();
+
+        (store, dir)
+    }
+
+    #[tokio::test]
+    async fn summary_is_never_treated_as_encrypted() {
+        // is_file_encrypted assumes every kind except Analysis is encrypted, but
+        // encrypt_entry only encrypts Qmdl and Gps. Without this, open_file looks
+        // for a -summary.json.age that was never written.
+        let (store, _dir) = test_store_with_encrypted_entry().await;
+        assert!(!store.is_file_encrypted(0, FileKind::Summary));
+        assert!(
+            store
+                .open_file(0, FileKind::Summary)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]

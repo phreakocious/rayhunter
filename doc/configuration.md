@@ -147,6 +147,14 @@ Consequences while encryption is on:
 - Manifest recovery does not find encrypted recordings. If the manifest is lost,
   the `.age` files survive but must be reassociated by hand.
 
+Two files are never encrypted, even with `encrypt_to` set: the analysis report
+(`.ndjson`) and the capture summary (`-summary.json`). Both stay plaintext so
+the web UI can render them while a capture is still recording, and the report
+view has no decryption path. The summary carries cell identities, tracking
+area codes and SMS destination numbers in the clear beside an encrypted QMDL.
+If you're relying on at-rest encryption, treat these two files as unprotected:
+delete them yourself if their contents shouldn't survive on disk.
+
 ## What the ntfy notification channel reveals
 
 Notifications are a convenience with a real cost, so decide deliberately.
