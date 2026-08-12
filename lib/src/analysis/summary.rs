@@ -109,18 +109,20 @@ impl CaptureSummary {
     fn record_cell(&mut self, sib1: &SystemInformationBlockType1, ctx: &ObservationContext) {
         let info = &sib1.cell_access_related_info;
         let plmns = crate::analysis::util::format_plmn_list(&info.plmn_identity_list);
-        let eci = bits_to_u32(&info.cell_identity.0);
-        let tac = bits_to_u32(&info.tracking_area_code.0) as u16;
+        let eci = bits_to_u32(info.cell_identity.0.iter().map(|b| *b));
+        let tac = bits_to_u32(info.tracking_area_code.0.iter().map(|b| *b)) as u16;
         // An ECI is only unique within a PLMN, so the key is the ECGI plus the
         // carrier. Reordering the advertised list yields a second row rather than
-        // a silent merge, which is the safe direction to fail.
-        let primary = plmns.first().cloned().unwrap_or_default();
-
+        // a silent merge, which is the safe direction to fail. Compared as
+        // `Option<&String>` rather than against a defaulted-empty primary so an
+        // empty list (a malformed SIB1 — TS 36.331 requires SIZE(1..6), but this
+        // tool's threat model is exactly malformed/adversarial broadcasts)
+        // dedups against itself instead of adding a new row every sighting.
         // ponytail: O(n) scan, n <= 256. Index by key if profiling ever says so.
         if let Some(existing) = self
             .cells
             .iter_mut()
-            .find(|c| c.eci == eci && c.arfcn == ctx.earfcn && c.plmns.first() == Some(&primary))
+            .find(|c| c.eci == eci && c.arfcn == ctx.earfcn && c.plmns.first() == plmns.first())
         {
             existing.last_seen = ctx.timestamp;
             existing.sib1_count += 1;
@@ -148,8 +150,11 @@ impl CaptureSummary {
     }
 }
 
-fn bits_to_u32(bits: &bitvec::vec::BitVec<u8, bitvec::order::Msb0>) -> u32 {
-    bits.iter().fold(0u32, |acc, b| (acc << 1) | (*b as u32))
+// Takes an iterator rather than naming `bitvec::vec::BitVec` directly, so
+// `lib` doesn't need `bitvec` as a dependency of its own — `telcom-parser`
+// doesn't re-export it, and this fork keeps changes upstream-PR-shaped.
+fn bits_to_u32(bits: impl Iterator<Item = bool>) -> u32 {
+    bits.fold(0u32, |acc, b| (acc << 1) | (b as u32))
 }
 
 /// Returns a stable label and, where the channel implies it, the direction.
@@ -246,11 +251,14 @@ mod tests {
     /// Big-endian bit-packs `value`'s low `width` bits, matching how
     /// `bits_to_u32` folds them back — inverse of that function, for building
     /// fixtures rather than reading real captures.
-    fn bits_from_u32(value: u32, width: usize) -> bitvec::vec::BitVec<u8, bitvec::order::Msb0> {
-        let mut bits = bitvec::vec::BitVec::<u8, bitvec::order::Msb0>::with_capacity(width);
-        for i in (0..width).rev() {
-            bits.push((value >> i) & 1 == 1);
-        }
+    ///
+    /// Generic and `Extend`-based, rather than naming `bitvec::vec::BitVec`
+    /// directly, so this crate doesn't need `bitvec` as its own dependency —
+    /// `T` is inferred from the `TrackingAreaCode`/`CellIdentity` constructor
+    /// at each call site. See the `bits_to_u32` doc comment.
+    fn bits_from_u32<T: Default + Extend<bool>>(value: u32, width: usize) -> T {
+        let mut bits = T::default();
+        bits.extend((0..width).rev().map(|i| (value >> i) & 1 == 1));
         bits
     }
 
@@ -442,6 +450,26 @@ mod tests {
             &ctx_earfcn(2100),
         );
         assert_eq!(s.cells[0].plmns, vec!["310-410", "313-100"]);
+    }
+
+    #[test]
+    fn empty_plmn_list_dedups_against_itself() {
+        // TS 36.331 requires plmn-IdentityList SIZE(1..6), so a spec-compliant
+        // SIB1 can't produce this — but this tool's threat model is exactly
+        // malformed and adversarial broadcasts, so a cell that omits its PLMN
+        // list must still collapse to one row rather than growing one per
+        // sighting.
+        let mut s = CaptureSummary::default();
+        s.observe(
+            &sib1_ie_multi(&[], 0x787b, 0x44e2701, 21),
+            &ctx_earfcn(2001),
+        );
+        s.observe(
+            &sib1_ie_multi(&[], 0x787b, 0x44e2701, 21),
+            &ctx_earfcn(2001),
+        );
+        assert_eq!(s.cells.len(), 1);
+        assert_eq!(s.cells[0].sib1_count, 2);
     }
 
     #[test]
