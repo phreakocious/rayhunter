@@ -4,6 +4,7 @@ use telcom_parser::lte_rrc::{BCCH_DL_SCH_MessageType, BCCH_DL_SCH_MessageType_c1
 
 use super::analyzer::{Analyzer, Event, EventType};
 use super::information_element::{InformationElement, LteInformationElement};
+use super::summary::SIB1;
 use deku::bitvec::*;
 
 pub struct TestAnalyzer {}
@@ -21,6 +22,10 @@ impl Analyzer for TestAnalyzer {
 
     fn get_version(&self) -> u32 {
         1
+    }
+
+    fn inputs(&self) -> &'static [&'static str] {
+        &[SIB1]
     }
 
     fn analyze_information_element(

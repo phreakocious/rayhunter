@@ -1,5 +1,6 @@
 use crate::analysis::analyzer::{Analyzer, Event, EventType};
 use crate::analysis::information_element::{InformationElement, LteInformationElement};
+use crate::analysis::summary::NAS_MESSAGE;
 use pycrate_rs::nas::NASMessage;
 use pycrate_rs::nas::emm::EMMMessage;
 use pycrate_rs::nas::generated::emm::emm_attach_reject::EMMCauseEMMCause as AttachRejectEMMCause;
@@ -106,6 +107,10 @@ impl Analyzer for DiagnosticAnalyzer {
 
     fn get_version(&self) -> u32 {
         1
+    }
+
+    fn inputs(&self) -> &'static [&'static str] {
+        &[NAS_MESSAGE]
     }
 
     fn analyze_information_element(

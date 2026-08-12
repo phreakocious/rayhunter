@@ -645,24 +645,15 @@ mod tests {
 
     #[test]
     fn every_analyzer_declares_its_inputs() {
-        // Diagnostic and Test have no single input kind — they legitimately keep
-        // the default `&[]` and render without a coverage count. Every other
-        // analyzer must declare, or its row silently loses its count.
-        // Exact strings from each analyzer's get_name(). TestAnalyzer is
-        // `test_analyzer: false` in AnalyzerConfig::default() so it will not
-        // appear here, but the entry keeps the test correct if that changes.
-        const NO_INPUTS: &[&str] = &[
-            "Diagnostic detector for messages which might lead to IMSI exposure",
-            "Test Analyzer",
-        ];
+        // Every analyzer inspects at least one message kind, or its row
+        // silently loses its coverage count.
         let harness = Harness::new_with_config(&AnalyzerConfig::default());
         for a in &harness.analyzers {
-            let name = a.get_name();
-            if NO_INPUTS.contains(&name.as_ref()) {
-                assert!(a.inputs().is_empty(), "{name} should declare no inputs");
-                continue;
-            }
-            assert!(!a.inputs().is_empty(), "{name} declares no inputs");
+            assert!(
+                !a.inputs().is_empty(),
+                "{} declares no inputs",
+                a.get_name()
+            );
         }
     }
 
