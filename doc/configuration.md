@@ -67,9 +67,11 @@ By default the web interface has **no authentication** and listens on all
 interfaces. Anyone who can reach the device can download every capture, rewrite
 the configuration, and delete recordings.
 
-Set both keys to require HTTP Basic auth. Setting only one leaves auth disabled
-and logs an error — failing open is deliberate, so a typo cannot lock you out of
-a headless device you may not be able to reach physically.
+Set a username and password under **Web UI Access** in the web interface's
+configuration dialog, or set both keys below by hand. Setting only one in the
+config file leaves auth disabled and logs an error — failing open is deliberate,
+so a typo cannot lock you out of a headless device you may not be able to reach
+physically. `POST /api/config` rejects that half-configured state outright.
 
 | Key | Required | Default | Description |
 | --- | --- | --- | --- |
@@ -82,7 +84,9 @@ auth_password = "choose-something-long"
 ```
 
 `GET /api/config` redacts `auth_password`, so the running password is never
-served back over the API.
+served back over the API, and reports `auth_username` only when auth is actually
+being enforced. `POST /api/config` keeps the running password when
+`auth_password` is omitted; clearing `auth_username` turns auth off.
 
 This is transport-unencrypted HTTP. On a network you do not trust, prefer
 reaching the interface over `adb forward tcp:8080 tcp:8080` rather than relying
