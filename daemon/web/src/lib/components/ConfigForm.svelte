@@ -792,6 +792,18 @@
 
                         <div class="flex items-center">
                             <input
+                                id="timing_advance"
+                                type="checkbox"
+                                bind:checked={config.analyzers.timing_advance}
+                                class="h-4 w-4 text-rayhunter-blue focus:ring-rayhunter-blue border-gray-300 rounded-sm"
+                            />
+                            <label for="timing_advance" class="ml-2 block text-sm text-gray-700">
+                                Timing Advance Collapse Heuristic
+                            </label>
+                        </div>
+
+                        <div class="flex items-center">
+                            <input
                                 id="test_analyzer"
                                 type="checkbox"
                                 bind:checked={config.analyzers.test_analyzer}

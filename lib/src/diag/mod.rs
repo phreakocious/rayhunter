@@ -57,11 +57,15 @@ pub enum DataType {
     Other(u32),
 }
 
+/// The offending frame is kept out of Display on purpose. The analysis report
+/// groups skipped messages by this string, so including per-frame bytes turns
+/// one parser gap into hundreds of identical-but-unique rows. Debug still has
+/// them.
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum DiagParsingError {
-    #[error("Failed to parse Message: {0}, data: {1:?}")]
+    #[error("Failed to parse Message: {0}")]
     MessageParsingError(deku::DekuError, Vec<u8>),
-    #[error("HDLC decapsulation of message failed: {0}, data: {1:?}")]
+    #[error("HDLC decapsulation of message failed: {0}")]
     HdlcDecapsulationError(hdlc::HdlcError, Vec<u8>),
 }
 

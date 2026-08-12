@@ -73,6 +73,18 @@ This analyzer tests whether the SIB1 message contains a complete SIB chain (SIB3
 
 On its own this might just be a misconfigured base station (though we have only seen it in the wild under suspicious circumstances) but combined with other heuristics such as **IMSI Requested** detection it should be considered as a strong indicator of malicious activity.
 
+### Timing Advance Collapse
+
+Timing advance is the correction the network tells your handset to apply so its uplink arrives aligned at the tower, which makes it a coarse ranging measure: one unit is about 78 m of separation. A macro cell is hundreds of metres to several kilometres away. A portable IMSI catcher is in a car or a backpack, and reads near zero.
+
+The heuristic does not alert on a small timing advance — plenty of legitimate cells are close by. It alerts on a *collapse*: a serving cell kilometres away replaced, between one report and the next, by something within ~160 m. Timing advance tracks movement smoothly, one unit at a time, so a single step from kilometres to metres is not something walking or driving produces.
+
+A handover to a legitimate nearby small cell — an office femtocell, a venue's indoor cell, a temporary cell at an event — looks identical from timing advance alone. Treat an alert as a prompt to check which cell you are camped on, and read it alongside the other heuristics; it is much more interesting when it lands next to an **IMSI Requested** or an attach reject than on its own.
+
+One trap is worth knowing about, because it produced the first false positive this heuristic ever emitted. A timing advance of zero does not necessarily mean zero distance: it also reads zero when no advance is being applied at all, which is the normal state while the handset is (re)synchronising its uplink. In a 3.4 hour capture the only zeros were three frames during an attach that the network then rejected — the handset was not near anything, it simply had not been told how early to transmit yet. The heuristic tells the two apart by checking the downlink and uplink frame timing offsets, which are exactly equal when the uplink is not aligned, and ignores those frames.
+
+This heuristic reads LTE L1 serving cell timing (diag log `0xb114`), which is by a wide margin the highest-volume log Rayhunter records — around 80% of a capture's bytes. Every other heuristic reads over-the-air RRC or NAS messages.
+
 ### Diagnostic Information 
 This analyzer displays some diagnostic information about when your device connects and disconnects from certain towers. It is helpful for analysis of suspicious PCAPs. The informational warnings in here can safely be ignored until there is a low, medium, or high severity warning. 
 

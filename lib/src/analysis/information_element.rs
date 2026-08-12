@@ -26,7 +26,35 @@ pub enum InformationElement {
     // so we box it to prevent the size of the enum (any variant) from blowing up.
     LTE(Box<LteInformationElement>),
     FiveG,
+    /// LTE layer-1 serving cell timing (diag log 0xb114).
+    ///
+    /// Unlike every other variant this is not an over-the-air message: it never
+    /// passes through GSMTAP, so `analyze_qmdl_message` builds it straight from
+    /// the diag log body.
+    LtePhyTiming(LtePhyTiming),
 }
+
+/// The parts of `diag::diaglog::ll1::ServingCellTiming` a heuristic can use.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LtePhyTiming {
+    /// Uplink timing advance, in units of 16 Ts. One unit is ~78 m of distance
+    /// to the serving cell, so this is a coarse "how far away is the tower".
+    pub timing_advance: u16,
+    /// Whether the uplink is time aligned at all.
+    ///
+    /// False when the downlink and uplink frame timing offsets are exactly
+    /// equal, i.e. no advance is being applied. That happens while
+    /// (re)synchronising, and reads as a timing advance of zero without meaning
+    /// the cell is close — the distinction a heuristic has to make before
+    /// treating a zero as "the tower is in the room".
+    pub ul_sync_established: bool,
+}
+
+/// Metres of distance to the serving cell per timing advance unit.
+///
+/// One unit is 16 Ts = 16/30720000 s of round-trip delay; at c that is ~156 m
+/// there and back, so ~78 m of separation.
+pub const METRES_PER_TA_UNIT: f64 = 78.0;
 
 #[derive(Debug)]
 pub enum LteInformationElement {

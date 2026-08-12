@@ -5,16 +5,21 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
 use crate::analysis::diagnostic::DiagnosticAnalyzer;
+use crate::diag::diaglog::LogBody;
 use crate::diag::{DiagParsingError, Message, MessagesContainer};
 use crate::gsmtap::{GsmtapHeader, GsmtapMessage, GsmtapType, parser as gsmtap_parser};
 use crate::util::RuntimeMetadata;
 
 use super::{
     connection_redirect_downgrade::ConnectionRedirect2GDowngradeAnalyzer,
-    imsi_requested::ImsiRequestedAnalyzer, incomplete_sib::IncompleteSibAnalyzer,
-    information_element::InformationElement, nas_null_cipher::NasNullCipherAnalyzer,
-    null_cipher::NullCipherAnalyzer, priority_2g_downgrade::LteSib6And7DowngradeAnalyzer,
+    imsi_requested::ImsiRequestedAnalyzer,
+    incomplete_sib::IncompleteSibAnalyzer,
+    information_element::{InformationElement, LtePhyTiming},
+    nas_null_cipher::NasNullCipherAnalyzer,
+    null_cipher::NullCipherAnalyzer,
+    priority_2g_downgrade::LteSib6And7DowngradeAnalyzer,
     test_analyzer::TestAnalyzer,
+    timing_advance::TimingAdvanceAnalyzer,
 };
 
 /// A list of booleans which stores information about which analyzers are enabled
@@ -30,6 +35,7 @@ pub struct AnalyzerConfig {
     pub incomplete_sib: bool,
     pub test_analyzer: bool,
     pub imsi_requested: bool,
+    pub timing_advance: bool,
 }
 
 impl Default for AnalyzerConfig {
@@ -43,6 +49,7 @@ impl Default for AnalyzerConfig {
             nas_null_cipher: true,
             incomplete_sib: true,
             test_analyzer: false,
+            timing_advance: true,
         }
     }
 }
@@ -365,6 +372,10 @@ impl Harness {
             harness.add_analyzer(Box::new(TestAnalyzer {}))
         }
 
+        if analyzer_config.timing_advance {
+            harness.add_analyzer(Box::new(TimingAdvanceAnalyzer::new()))
+        }
+
         if analyzer_config.diagnostic_analyzer {
             harness.add_analyzer(Box::new(DiagnosticAnalyzer {}));
         }
@@ -426,7 +437,10 @@ impl Harness {
         let qmdl_message = match maybe_qmdl_message {
             Ok(msg) => msg,
             Err(err) => {
-                row.skipped_message_reason = Some(format!("{err:?}"));
+                // Display, not Debug: the report groups rows by this string and
+                // Debug carries the raw frame, making every row unique.
+                debug!("{err:?}");
+                row.skipped_message_reason = Some(err.to_string());
                 return row;
             }
         };
@@ -436,6 +450,25 @@ impl Harness {
             Message::Log { log_type, .. } => Some(*log_type),
             _ => None,
         };
+
+        // L1 timing has no GSMTAP encapsulation, so it would be dropped by
+        // parse() below. Hand it to the analyzers here instead. This is the
+        // only information element not sourced from an over-the-air message.
+        if let Message::Log {
+            body: LogBody::LteLl1ServingCellTiming { data },
+            timestamp,
+            ..
+        } = &qmdl_message
+        {
+            row.packet_timestamp = Some(timestamp.to_datetime());
+            let ie = InformationElement::LtePhyTiming(LtePhyTiming {
+                timing_advance: data.starting_ul_timing_advance,
+                ul_sync_established: data.starting_dl_frame_timing_offs
+                    != data.starting_ul_frame_timing_offs,
+            });
+            row.events = self.analyze_information_element(&ie);
+            return row;
+        }
         let (timestamp, gsmtap_msg) = match gsmtap_parser::parse(qmdl_message) {
             Ok(Some(msg)) => msg,
             Ok(None) => {
