@@ -41,8 +41,13 @@
     $effect(() => {
         const interval = setInterval(async () => {
             try {
-                // Don't update UI if browser tab isn't visible
-                if (document.hidden) {
+                // Don't poll the device while the tab is hidden — it saves
+                // traffic and battery on hardware that has little of either.
+                // But never skip the *first* load: a tab opened in the
+                // background, or restored by the browser on startup, would
+                // otherwise sit on "Loading..." forever, because `loaded` is
+                // only set at the end of this block.
+                if (document.hidden && loaded) {
                     return;
                 }
 
