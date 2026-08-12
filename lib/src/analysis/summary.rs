@@ -7,6 +7,8 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, FixedOffset};
+use pycrate_rs::nas::NASMessage;
+use pycrate_rs::nas::emm::EMMMessage;
 use serde::Serialize;
 use telcom_parser::lte_rrc::{
     BCCH_DL_SCH_Message, BCCH_DL_SCH_MessageType, BCCH_DL_SCH_MessageType_c1, DL_DCCH_Message,
@@ -45,6 +47,11 @@ pub struct ObservationContext {
 // long drives make the early cells the uninteresting ones.
 const MAX_CELLS: usize = 256;
 
+/// Maximum MO SMS attempts retained. Same cap and same first-N-plus-counter
+/// shape as `MAX_CELLS`; SMS attempts are rare enough that a real capture
+/// should never come close.
+const MAX_MO_SMS: usize = 256;
+
 #[derive(Serialize, Debug)]
 pub struct CellObservation {
     /// Unmasked. See `gsmtap::parser::observation_metadata`.
@@ -64,6 +71,28 @@ pub struct CellObservation {
     pub sib1_count: u64,
 }
 
+/// The network's answer to an MO SMS, decoded from RP-ACK / RP-ERROR.
+#[derive(Serialize, Debug, Clone, Copy)]
+pub enum SmsOutcome {
+    Ack,
+    Error { cause: u8, text: &'static str },
+}
+
+/// A device-originated SMS attempt and, once seen, the network's reply.
+///
+/// Recorded even when the attempt's header doesn't parse — that an MO SMS
+/// happened is the fact worth keeping. See `sms::parse_mo`.
+#[derive(Serialize, Debug)]
+pub struct MoSms {
+    pub timestamp: DateTime<FixedOffset>,
+    pub smsc: Option<String>,
+    pub destination: Option<String>,
+    pub user_data_len: Option<u8>,
+    pub rp_ref: u8,
+    /// `None` means no reply was seen before the capture ended.
+    pub outcome: Option<SmsOutcome>,
+}
+
 #[derive(Serialize, Default, Debug)]
 pub struct CaptureSummary {
     /// Every message kind seen, by stable human label.
@@ -80,6 +109,10 @@ pub struct CaptureSummary {
     /// the same unrepresented cell increments this on every sighting, and SIB1
     /// repeats thousands of times per capture.
     pub cell_observations_dropped: u64,
+    pub mo_sms: Vec<MoSms>,
+    /// Each MO SMS is a distinct event, so unlike the cell counter this really
+    /// does count dropped entries.
+    pub mo_sms_dropped: u64,
 }
 
 impl CaptureSummary {
@@ -103,6 +136,29 @@ impl CaptureSummary {
             && let BCCH_DL_SCH_MessageType_c1::SystemInformationBlockType1(sib1) = c1
         {
             self.record_cell(sib1, ctx);
+        }
+        // Same reasoning: classify() only returns NAS_MESSAGE, reaching the SMS
+        // bytes means matching the same chain again. See
+        // imsi_requested.rs:206-240 for the same destructuring.
+        if label == NAS_MESSAGE
+            && let InformationElement::LTE(lte) = ie
+            && let LteInformationElement::NAS(msg) = &**lte
+        {
+            match msg {
+                NASMessage::EMMMessage(EMMMessage::EMMULNASTransport(t)) => {
+                    let container = &t.nas_container.inner.buf;
+                    if is_sms_container(container) {
+                        self.record_mo_sms(container, ctx);
+                    }
+                }
+                NASMessage::EMMMessage(EMMMessage::EMMDLNASTransport(t)) => {
+                    let container = &t.nas_container.inner.buf;
+                    if is_sms_container(container) {
+                        self.record_sms_reply(container);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -148,6 +204,48 @@ impl CaptureSummary {
             sib1_count: 1,
         });
     }
+
+    fn record_mo_sms(&mut self, container: &[u8], ctx: &ObservationContext) {
+        if self.mo_sms.len() >= MAX_MO_SMS {
+            self.mo_sms_dropped += 1;
+            return;
+        }
+        let parsed = super::sms::parse_mo(container);
+        self.mo_sms.push(MoSms {
+            timestamp: ctx.timestamp,
+            smsc: parsed.as_ref().and_then(|a| a.smsc.clone()),
+            destination: parsed.as_ref().and_then(|a| a.destination.clone()),
+            user_data_len: parsed.as_ref().and_then(|a| a.user_data_len),
+            rp_ref: parsed.as_ref().map(|a| a.rp_ref).unwrap_or(0),
+            outcome: None,
+        });
+    }
+
+    fn record_sms_reply(&mut self, container: &[u8]) {
+        let Some(reply) = super::sms::parse_reply(container) else {
+            return;
+        };
+        let (rp_ref, outcome) = match reply {
+            super::sms::SmsReply::Ack { rp_ref } => (rp_ref, SmsOutcome::Ack),
+            super::sms::SmsReply::Error { rp_ref, cause } => (
+                rp_ref,
+                SmsOutcome::Error {
+                    cause,
+                    text: super::sms::rp_cause_text(cause),
+                },
+            ),
+        };
+        // Most recent unmatched attempt with this reference. rp_ref is 8 bits and
+        // wraps, so a map keyed on it would overwrite a pending attempt.
+        if let Some(pending) = self
+            .mo_sms
+            .iter_mut()
+            .rev()
+            .find(|s| s.rp_ref == rp_ref && s.outcome.is_none())
+        {
+            pending.outcome = Some(outcome);
+        }
+    }
 }
 
 // Takes an iterator rather than naming `bitvec::vec::BitVec` directly, so
@@ -155,6 +253,14 @@ impl CaptureSummary {
 // doesn't re-export it, and this fork keeps changes upstream-PR-shaped.
 fn bits_to_u32(bits: impl Iterator<Item = bool>) -> u32 {
     bits.fold(0u32, |acc, b| (acc << 1) | (b as u32))
+}
+
+/// True if `container`'s first byte declares protocol discriminator SMS
+/// (0x09) in its low nibble, per 3GPP TS 24.007 §11.2.3.1. Not every EMM
+/// UL/DL NAS transport carries SMS — this is the guard that keeps other
+/// generic NAS transports from being recorded as SMS attempts.
+fn is_sms_container(container: &[u8]) -> bool {
+    container.first().is_some_and(|b| b & 0x0f == 0x09)
 }
 
 /// Returns a stable label and, where the channel implies it, the direction.
@@ -202,7 +308,6 @@ fn bcch_label(msg: &BCCH_DL_SCH_Message) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pycrate_rs::nas::NASMessage;
     use telcom_parser::decode;
     use telcom_parser::lte_rrc::{
         CellIdentity, FreqBandIndicator, MCC, MCC_MNC_Digit, MNC, PLMN_Identity, PLMN_IdentityInfo,
@@ -344,6 +449,97 @@ mod tests {
         let msg = NASMessage::parse(&[0x62, 0x04, 0xcd, 0x24]).expect("valid NAS ESM message");
         InformationElement::LTE(Box::new(LteInformationElement::NAS(msg)))
     }
+
+    /// Wraps an SMS CP-DATA `container` in an `EMMULNASTransport` NAS message,
+    /// the same as `record_mo_sms` expects to unwrap. `0x07` is security
+    /// header NoSecurity / protocol discriminator EMM; `0x63` is EMM message
+    /// type UplinkNASTransport (3GPP TS 24.301 Table 9.8.1).
+    fn nas_ul_transport(container: impl AsRef<[u8]>) -> InformationElement {
+        let container = container.as_ref();
+        let mut bytes = vec![0x07, 0x63, container.len() as u8];
+        bytes.extend_from_slice(container);
+        let msg = NASMessage::parse(&bytes).expect("valid EMM UL NAS Transport");
+        InformationElement::LTE(Box::new(LteInformationElement::NAS(msg)))
+    }
+
+    /// Same as `nas_ul_transport`, but `0x62` is EMM message type
+    /// DownlinkNASTransport.
+    fn nas_dl_transport(container: impl AsRef<[u8]>) -> InformationElement {
+        let container = container.as_ref();
+        let mut bytes = vec![0x07, 0x62, container.len() as u8];
+        bytes.extend_from_slice(container);
+        let msg = NASMessage::parse(&bytes).expect("valid EMM DL NAS Transport");
+        InformationElement::LTE(Box::new(LteInformationElement::NAS(msg)))
+    }
+
+    /// Builds a CP-DATA carrying RP-ERROR: msg type 0x05, `rp_ref`, a 1-byte
+    /// cause length, and `cause`. `0x09` is CP-DATA's own protocol
+    /// discriminator/TI byte, discriminator SMS in the low nibble.
+    fn reply_err(rp_ref: u8, cause: u8) -> Vec<u8> {
+        vec![0x09, 0x01, 0x04, 0x05, rp_ref, 0x01, cause]
+    }
+
+    /// Builds a CP-DATA carrying RP-ACK: msg type 0x03 and `rp_ref`.
+    fn reply_ack(rp_ref: u8) -> Vec<u8> {
+        vec![0x09, 0x01, 0x02, 0x03, rp_ref]
+    }
+
+    /// The three real MO SMS attempts from `1786539497-full.pcapng`, frames
+    /// 189/266/348 (`tshark -r 1786539497-full.pcapng -Y
+    /// 'nas_eps.emm.nas_msg_cont' -T fields -e frame.number -e
+    /// nas_eps.emm.nas_msg_cont`). rp_ref 2/3/4 respectively; see
+    /// `sms::tests::MO` for the same frame 189 bytes.
+    const MO_1: &[u8] = &[
+        0x19, 0x01, 0x6a, 0x00, 0x02, 0x00, 0x07, 0x91, 0x21, 0x60, 0x13, 0x03, 0x00, 0xf4, 0x5e,
+        0x41, 0x01, 0x0b, 0x91, 0x71, 0x02, 0x56, 0x51, 0x40, 0xf4, 0x00, 0x04, 0x51, 0x70, 0x00,
+        0x00, 0x4d, 0x15, 0x02, 0x00, 0x00, 0x10, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x8e, 0x2a, 0x5f, 0x1c, 0xa6, 0x8d, 0xdb, 0xe0, 0xe1, 0x35, 0x4c, 0x10, 0x89, 0x03,
+        0x30, 0x23, 0x82, 0x13, 0x00, 0x00, 0x00, 0x00, 0x04, 0x73, 0x92, 0x19, 0x94, 0x58, 0x4d,
+        0x01, 0x01, 0x4e, 0x02, 0x00, 0x01, 0x2f, 0x10, 0xa0, 0x00, 0x00, 0x05, 0x59, 0x10, 0x10,
+        0xff, 0xff, 0xff, 0xff, 0x89, 0x00, 0x00, 0x10, 0x00, 0x14, 0x08, 0x3a, 0x65, 0x46, 0x10,
+        0x81, 0x31, 0x88, 0x08,
+    ];
+
+    const MO_2: &[u8] = &[
+        0x29, 0x01, 0x6a, 0x00, 0x03, 0x00, 0x07, 0x91, 0x21, 0x60, 0x13, 0x03, 0x00, 0xf4, 0x5e,
+        0x41, 0x02, 0x0b, 0x91, 0x71, 0x02, 0x56, 0x51, 0x40, 0xf4, 0x00, 0x04, 0x51, 0x70, 0x00,
+        0x00, 0x4d, 0x15, 0x02, 0x00, 0x00, 0x10, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x8e, 0x2a, 0x5f, 0x1c, 0xa6, 0x8d, 0xdb, 0xe0, 0xe1, 0x35, 0x4c, 0x10, 0x89, 0x03,
+        0x30, 0x23, 0x82, 0x13, 0x00, 0x00, 0x00, 0x00, 0x04, 0x73, 0x92, 0x19, 0x94, 0x58, 0x4d,
+        0x01, 0x01, 0x4e, 0x02, 0x00, 0x01, 0x2f, 0x10, 0xa0, 0x00, 0x00, 0x05, 0x59, 0x10, 0x10,
+        0xff, 0xff, 0xff, 0xff, 0x89, 0x00, 0x00, 0x10, 0x00, 0x14, 0x08, 0x3a, 0x65, 0x46, 0x10,
+        0x81, 0x31, 0x88, 0x08,
+    ];
+
+    const MO_3: &[u8] = &[
+        0x39, 0x01, 0x6a, 0x00, 0x04, 0x00, 0x07, 0x91, 0x21, 0x60, 0x13, 0x03, 0x00, 0xf4, 0x5e,
+        0x41, 0x03, 0x0b, 0x91, 0x71, 0x02, 0x56, 0x51, 0x40, 0xf4, 0x00, 0x04, 0x51, 0x70, 0x00,
+        0x00, 0x4d, 0x15, 0x02, 0x00, 0x00, 0x10, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x8e, 0x2a, 0x5f, 0x1c, 0xa6, 0x8d, 0xdb, 0xe0, 0xe1, 0x35, 0x4c, 0x10, 0x89, 0x03,
+        0x30, 0x23, 0x82, 0x13, 0x00, 0x00, 0x00, 0x00, 0x04, 0x73, 0x92, 0x19, 0x94, 0x58, 0x4d,
+        0x01, 0x01, 0x4e, 0x02, 0x00, 0x01, 0x2f, 0x10, 0xa0, 0x00, 0x00, 0x05, 0x59, 0x10, 0x10,
+        0xff, 0xff, 0xff, 0xff, 0x89, 0x00, 0x00, 0x10, 0x00, 0x14, 0x08, 0x3a, 0x65, 0x46, 0x10,
+        0x81, 0x31, 0x88, 0x08,
+    ];
+
+    /// `MO_1` with byte index 4 (the rp_ref) forced to 7, so all three replies
+    /// in `reply_matches_most_recent_unmatched_attempt` share one reference.
+    const MO_REF7: &[u8] = &[
+        0x19, 0x01, 0x6a, 0x00, 0x07, 0x00, 0x07, 0x91, 0x21, 0x60, 0x13, 0x03, 0x00, 0xf4, 0x5e,
+        0x41, 0x01, 0x0b, 0x91, 0x71, 0x02, 0x56, 0x51, 0x40, 0xf4, 0x00, 0x04, 0x51, 0x70, 0x00,
+        0x00, 0x4d, 0x15, 0x02, 0x00, 0x00, 0x10, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x8e, 0x2a, 0x5f, 0x1c, 0xa6, 0x8d, 0xdb, 0xe0, 0xe1, 0x35, 0x4c, 0x10, 0x89, 0x03,
+        0x30, 0x23, 0x82, 0x13, 0x00, 0x00, 0x00, 0x00, 0x04, 0x73, 0x92, 0x19, 0x94, 0x58, 0x4d,
+        0x01, 0x01, 0x4e, 0x02, 0x00, 0x01, 0x2f, 0x10, 0xa0, 0x00, 0x00, 0x05, 0x59, 0x10, 0x10,
+        0xff, 0xff, 0xff, 0xff, 0x89, 0x00, 0x00, 0x10, 0x00, 0x14, 0x08, 0x3a, 0x65, 0x46, 0x10,
+        0x81, 0x31, 0x88, 0x08,
+    ];
+
+    /// The RP-ERROR replies to MO_1/MO_2/MO_3, cause 50 "Requested facility
+    /// not subscribed" — frames 196/274/356 of the same capture.
+    const REPLY_1: &[u8] = &[0x99, 0x01, 0x04, 0x05, 0x02, 0x01, 0x32];
+    const REPLY_2: &[u8] = &[0xa9, 0x01, 0x04, 0x05, 0x03, 0x01, 0x32];
+    const REPLY_3: &[u8] = &[0xb9, 0x01, 0x04, 0x05, 0x04, 0x01, 0x32];
 
     #[test]
     fn counts_message_kinds() {
@@ -495,5 +691,64 @@ mod tests {
         }
         assert_eq!(s.cells.len(), 256);
         assert_eq!(s.cell_observations_dropped, 1000);
+    }
+
+    #[test]
+    fn records_all_three_real_attempts() {
+        let mut s = CaptureSummary::default();
+        for (mo, reply, r) in [(MO_1, REPLY_1, 2), (MO_2, REPLY_2, 3), (MO_3, REPLY_3, 4)] {
+            s.observe(&nas_ul_transport(mo), &ctx(Some(true)));
+            s.observe(&nas_dl_transport(reply), &ctx(Some(false)));
+            assert_eq!(s.mo_sms.last().unwrap().rp_ref, r);
+        }
+        assert_eq!(s.mo_sms.len(), 3);
+        for sms in &s.mo_sms {
+            assert!(matches!(
+                sms.outcome,
+                Some(SmsOutcome::Error { cause: 50, .. })
+            ));
+            assert_eq!(sms.destination.as_deref(), Some("+17206515044"));
+        }
+    }
+
+    #[test]
+    fn reply_matches_most_recent_unmatched_attempt() {
+        // rp_ref is 8 bits and wraps. Three attempts sharing one reference must
+        // still produce three distinct outcomes, with none overwritten.
+        let mut s = CaptureSummary::default();
+        s.observe(&nas_ul_transport(MO_REF7), &ctx(Some(true)));
+        s.observe(&nas_dl_transport(reply_err(7, 50)), &ctx(Some(false)));
+        s.observe(&nas_ul_transport(MO_REF7), &ctx(Some(true)));
+        s.observe(&nas_dl_transport(reply_err(7, 42)), &ctx(Some(false)));
+        s.observe(&nas_ul_transport(MO_REF7), &ctx(Some(true)));
+        s.observe(&nas_dl_transport(reply_ack(7)), &ctx(Some(false)));
+
+        assert_eq!(s.mo_sms.len(), 3);
+        assert!(matches!(
+            s.mo_sms[0].outcome,
+            Some(SmsOutcome::Error { cause: 50, .. })
+        ));
+        assert!(matches!(
+            s.mo_sms[1].outcome,
+            Some(SmsOutcome::Error { cause: 42, .. })
+        ));
+        assert!(matches!(s.mo_sms[2].outcome, Some(SmsOutcome::Ack)));
+    }
+
+    #[test]
+    fn reply_with_no_pending_attempt_is_dropped() {
+        let mut s = CaptureSummary::default();
+        s.observe(&nas_dl_transport(reply_err(9, 50)), &ctx(Some(false)));
+        assert!(s.mo_sms.is_empty());
+    }
+
+    #[test]
+    fn unparseable_mo_still_records_the_attempt() {
+        // That an MO SMS happened is the fact worth keeping even when the
+        // header is junk.
+        let mut s = CaptureSummary::default();
+        s.observe(&nas_ul_transport(&[0x19, 0x01, 0xff]), &ctx(Some(true)));
+        assert_eq!(s.mo_sms.len(), 1);
+        assert_eq!(s.mo_sms[0].destination, None);
     }
 }
